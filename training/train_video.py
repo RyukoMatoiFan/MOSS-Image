@@ -1,0 +1,494 @@
+"""LoRA and full fine-tuning trainer for the MOSS-Image video DiT.
+
+Supports both 64-channel Wan 2.1 shards and 128-channel FLUX.2 shards
+(auto-detected from the cache):
+
+* One clip per micro-step with gradient accumulation across ``--accum``
+  presentations per optimizer update.
+* LoRA mode trains block adapters with AdamW alongside fp32 I/O layers.
+* ``--full-ft`` trains all parameters in bf16 using :class:`FusedAdafactor`
+  (fp32 temporary updates + stochastic rounding back to bf16) and optional
+  async block ring swapping with CPU gradient accumulation.
+* ``--ref-dropout`` trains the pure-T2V fraction (clip without first-frame ref),
+  ``--ref-noise-max`` perturbs clean reference latents, ``--pyoco-alpha``
+  samples temporally correlated PYoCo noise, and ``--cfg-dropout`` swaps in
+  the shared empty context.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import random
+import time
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file, save_file
+
+from training.video_model import (
+    inspect_checkpoint_latent_channels,
+    load_video_checkpoint,
+    video_forward,
+)
+
+logger = logging.getLogger(__name__)
+VAL_SIGMAS = (0.2, 0.5, 0.8)
+
+
+def sample_pyoco_noise(
+    shape: tuple[int, ...] | torch.Size,
+    alpha: float,
+    *,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample PYoCo correlated video noise with marginal ``N(0, I)`` per frame.
+
+    For ``alpha > 0``, ``eps = alpha * eps_shared + sqrt(1 - alpha^2) * eps_ind``
+    so each frame keeps unit variance while inter-frame correlation is ``alpha^2``.
+    ``shape`` is expected to have time at dimension 1 (``[B, T, C, h, w]``) or
+    dimension 0 when 4D (``[T, C, h, w]``).
+    """
+
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"pyoco_alpha must be in [0, 1], got {alpha}.")
+    if alpha == 0.0:
+        return torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    if len(shape) == 5:
+        shared_shape = (shape[0], 1, *shape[2:])
+    elif len(shape) == 4:
+        shared_shape = (1, *shape[1:])
+    else:
+        raise ValueError(f"Expected 4D or 5D latent shape for PYoCo noise, got {tuple(shape)}.")
+    eps_shared = torch.randn(shared_shape, device=device, dtype=torch.float32, generator=generator)
+    eps_ind = torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
+    scale_ind = math.sqrt(max(0.0, 1.0 - alpha * alpha))
+    return (alpha * eps_shared + scale_ind * eps_ind).to(dtype)
+
+
+def save_video_checkpoint(model: torch.nn.Module, adapter_path: Path) -> None:
+    """Save the LoRA adapter plus the trained I/O base weights beside it.
+
+    The I/O weights live in ``<stem>.io.safetensors`` (fp32) so the video
+    interface can be reconstructed alongside the adapter.
+    """
+
+    from training.lora import save_lora
+
+    save_lora(model, adapter_path)
+    save_file({
+        "video_embedder.weight": model.video_embedder.weight.detach().float().cpu(),
+        "video_embedder.bias": model.video_embedder.bias.detach().float().cpu(),
+        "final_linear_video.weight": model.final_linear_video.weight.detach().float().cpu(),
+    }, str(adapter_path.with_suffix(".io.safetensors")))
+
+
+def load_video_io(model: torch.nn.Module, adapter_path: Path) -> None:
+    """Restore I/O weights saved next to an adapter by :func:`save_video_checkpoint`."""
+
+    io_path = adapter_path.with_suffix(".io.safetensors")
+    if not io_path.is_file():
+        raise FileNotFoundError(f"I/O checkpoint missing beside adapter: {io_path}")
+    state = load_file(str(io_path))
+    model.video_embedder.load_state_dict({
+        "weight": state["video_embedder.weight"].to(model.video_embedder.weight.dtype),
+        "bias": state["video_embedder.bias"].to(model.video_embedder.bias.dtype),
+    })
+    model.final_linear_video.load_state_dict({
+        "weight": state["final_linear_video.weight"].to(model.final_linear_video.weight.dtype),
+    })
+
+
+class ClipDataset:
+    """Lazy shard reader over a video_precache output directory."""
+
+    def __init__(self, cache: Path) -> None:
+        self.cache = cache
+        self.rows = [json.loads(line) for line in (cache / "index.jsonl").read_text(encoding="utf-8").splitlines() if line]
+        if not self.rows:
+            raise ValueError(f"Empty index: {cache / 'index.jsonl'}")
+        missing = [row["file"] for row in self.rows if not (cache / str(row["file"])).is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing shards: {missing[:3]}")
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        row = self.rows[index]
+        shard = load_file(str(self.cache / str(row["file"])))
+        if "context" not in shard:
+            raise KeyError(f"{row['file']} has no context; run video_precache with --text.")
+        return {
+            "latents": shard["latents"],      # [Lt, C, h, w] bf16, whitened
+            "ref": shard["ref"],              # [C, h, w] bf16, clean first frame
+            "context": shard["context"],      # [seq, text_dim] bf16
+        }
+
+    @property
+    def latent_channels(self) -> int:
+        return int(self[0]["latents"].shape[1])
+
+
+def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int,
+          alpha: float, accum: int, ref_dropout: float, cfg_dropout: float,
+          device: torch.device, save_every: int, log_every: int, seed: int,
+          resume: Path | None, head_init: str, gradient_checkpointing: bool,
+          io_lr: float | None = None, grad_clip: float = 1.0, wd: float = 0.01,
+          warmup_updates: int = 150, val_every: int = 250, val_count: int = 8,
+          val_cache: Path | None = None, full_ft: bool = False,
+          blocks_to_swap: int = 42, pyoco_alpha: float = 0.0,
+          ref_noise_max: float = 0.0, io_init: Path | None = None,
+          image_cache: Path | None = None, image_prob: float = 0.0) -> Path:
+    """Run LoRA or full fine-tuning (FFT); returns the final checkpoint path.
+
+    ``full_ft`` trains all bf16 parameters with :class:`FusedAdafactor`
+    (absolute LR, FP32 temporary updates, and stochastic rounding back to bf16)
+    and optional :class:`VideoBlockRingOffloader` block swapping with CPU
+    gradient accumulation when ``accum > 1``.
+    """
+
+    from training.flow import FlowMatcher
+    from training.lora import inject_lora, load_lora
+
+    if not 0.0 <= pyoco_alpha <= 1.0:
+        raise ValueError(f"pyoco_alpha must be in [0, 1], got {pyoco_alpha}.")
+    if not 0.0 <= ref_noise_max <= 1.0:
+        raise ValueError(f"ref_noise_max must be in [0, 1], got {ref_noise_max}.")
+    if not 0.0 <= image_prob <= 1.0:
+        raise ValueError(f"image_prob must be in [0, 1], got {image_prob}.")
+
+    io_lr = lr if io_lr is None else io_lr
+
+    dataset = ClipDataset(cache)
+    latent_channels = dataset.latent_channels
+    image_dataset = ClipDataset(image_cache) if (image_cache is not None and image_prob > 0.0) else None
+    if image_dataset is not None and image_dataset.latent_channels != latent_channels:
+        raise ValueError(
+            f"image_cache latent_channels ({image_dataset.latent_channels}) does not match "
+            f"video cache ({latent_channels})."
+        )
+    empty_context = load_file(str(cache / "empty.safetensors"))["context"]
+    torch.manual_seed(seed)
+
+    dit_path = resume if (full_ft and resume is not None) else dit
+    ckpt_channels = inspect_checkpoint_latent_channels(dit_path)
+    if full_ft and latent_channels == 64 and ckpt_channels != 64 and resume is None and io_init is None:
+        raise ValueError(
+            f"--full-ft with 64-ch latents requires a 64-ch checkpoint, --resume, or --io-init "
+            f"(got {dit_path} with I/O width {ckpt_channels})."
+        )
+    model = load_video_checkpoint(
+        dit_path,
+        latent_channels=latent_channels,
+        dtype=torch.bfloat16,
+        gradient_checkpointing=gradient_checkpointing,
+        head_init=head_init,
+        io_init=io_init,
+    )
+    logger.info(
+        "loaded DiT %s (ckpt_channels=%s, target_channels=%d, full_ft=%s)",
+        dit_path, ckpt_channels, latent_channels, full_ft,
+    )
+
+    if full_ft:
+        from training.fused_adafactor import FusedAdafactor
+        from training.video_block_swap import VideoBlockRingOffloader
+
+        for parameter in model.parameters():
+            parameter.requires_grad_(True)
+        use_ring_offload = blocks_to_swap > 0 and device.type == "cuda" and len(model.layers) > 2
+        if use_ring_offload:
+            if not gradient_checkpointing:
+                raise ValueError("full-FT ring swap requires gradient checkpointing")
+            # Non-block parameters (embeddings, heads, norms) stay on GPU.
+            saved_layers = model.layers
+            model.layers = torch.nn.ModuleList()
+            model.to(device)
+            model.layers = saved_layers
+            model.offloader = VideoBlockRingOffloader(
+                model.layers, device, blocks_to_swap=blocks_to_swap, ring_size=2,
+            )
+        else:
+            model.offloader = None
+            model.to(device)
+        model.train()
+        accum_device = "cpu" if (accum > 1 and device.type == "cuda") else "device"
+        optimizer = FusedAdafactor(
+            model.named_parameters(),
+            lr=lr,
+            weight_decay=wd,
+            state_device=device,
+            gradient_accumulation_device=accum_device,
+        )
+        optimizer.install_hooks()
+        base_lrs = [group["lr"] for group in optimizer.param_groups]
+    else:
+        # Train the video I/O projections fully alongside block LoRA adapters.
+        inject_lora(model, rank=rank, alpha=alpha, targets="blocks")
+        for parameter in (*model.video_embedder.parameters(), *model.final_linear_video.parameters()):
+            parameter.requires_grad_(True)
+        model.video_embedder = model.video_embedder.float()
+        model.final_linear_video = model.final_linear_video.float()
+        if resume is not None:
+            load_lora(model, resume)
+            if resume.with_suffix(".io.safetensors").is_file():
+                load_video_io(model, resume)
+            logger.info("resumed LoRA + I/O from %s", resume)
+        model.to(device)  # after inject_lora: adapters created on CPU would otherwise stay there
+        model.train()
+        adapters = [parameter for name, parameter in model.named_parameters()
+                    if parameter.requires_grad and (".lora_A" in name or ".lora_B" in name)]
+        io_parameters = [*model.video_embedder.parameters(), *model.final_linear_video.parameters()]
+        adapter_ids = {id(parameter) for parameter in adapters}
+        assert not any(id(parameter) in adapter_ids for parameter in io_parameters), \
+            "optimizer parameter groups must be disjoint"
+        optimizer = torch.optim.AdamW([
+            {"params": adapters},
+            {"params": io_parameters, "lr": io_lr},
+        ], lr=lr, weight_decay=wd)
+        base_lrs = [group["lr"] for group in optimizer.param_groups]
+
+    flow = FlowMatcher()
+    out.mkdir(parents=True, exist_ok=True)
+    log_path = out / "train_log.jsonl"
+    rng = random.Random(seed)
+    start_update = 1
+    if resume is not None:
+        prior_state = resume.parent / "trainer_state.pt"
+        checkpoint_updates = [int(p.stem.replace("full_step", ""))
+                              for p in out.glob("full_step*.safetensors")
+                              if p.stem.replace("full_step", "").isdigit()]
+        weights_update = max(checkpoint_updates) if checkpoint_updates else 0
+        if prior_state.is_file():
+            saved = torch.load(prior_state, map_location="cpu", weights_only=False)
+            state_update = int(saved["update"])
+            if weights_update > state_update:
+                logger.warning(
+                    "trainer_state.pt says update %d but the newest checkpoint is %d: "
+                    "resuming at %d with fresh optimizer state",
+                    state_update, weights_update, weights_update + 1,
+                )
+                start_update = weights_update + 1
+            else:
+                optimizer.load_state_dict(saved["optimizer"])
+                start_update = state_update + 1
+            torch.set_rng_state(saved["torch_rng"].cpu())
+            rng.setstate(saved["rng"])
+            logger.info("resumed optimizer/RNG state at update %d", start_update)
+        elif weights_update:
+            start_update = weights_update + 1
+            logger.info("no trainer_state.pt; resuming from checkpoint at update %d", start_update)
+    order = list(range(len(dataset)))
+    rng.shuffle(order)
+    cursor = 0
+    image_order = list(range(len(image_dataset))) if image_dataset is not None else []
+    rng.shuffle(image_order)
+    image_cursor = 0
+    latest = out / "latest.safetensors"
+    started = time.perf_counter()
+    optimizer.zero_grad(set_to_none=True)
+    loss_sum = 0.0
+
+    # Fixed-noise validation probes evaluated over stratified sigmas (0.2, 0.5, 0.8)
+    # matching the active conditioning mode (reference-free when ref_dropout >= 1.0).
+    val_source = ClipDataset(val_cache) if val_cache is not None else dataset
+    val_probes = []
+    for probe_index in range(min(val_count, len(val_source))):
+        probe_clip = val_source[probe_index]
+        generator = torch.Generator().manual_seed(10_000 + probe_index)
+        probe_noise = sample_pyoco_noise(
+            (1, *probe_clip["latents"].shape),
+            pyoco_alpha,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            generator=generator,
+        )
+        val_probes.append((probe_clip, probe_noise))
+
+    @torch.no_grad()
+    def validate() -> float:
+        if not val_probes:
+            return 0.0
+        model.eval()
+        offloader = getattr(model, "offloader", None)
+        if offloader is not None:
+            offloader.begin_forward()
+        losses = []
+        use_ref = ref_dropout < 1.0
+        for probe_clip, probe_noise in val_probes:
+            clean = probe_clip["latents"].unsqueeze(0).to(device)
+            noise_dev = probe_noise.to(device)
+            probe_ref = probe_clip["ref"].to(device) if use_ref else None
+            probe_ctx = probe_clip["context"].to(device)
+            for sigma_val in VAL_SIGMAS:
+                probe_sigma = torch.tensor([sigma_val], device=device, dtype=torch.float32)
+                noisy, target = flow.noisy_latent(clean, probe_sigma, noise_dev)
+                predicted = video_forward(
+                    model, noisy[0], probe_ctx, flow.timestep(probe_sigma), ref=probe_ref
+                )
+                losses.append(torch.nn.functional.mse_loss(predicted.float(), target[0].float()).item())
+        model.train()
+        if offloader is not None:
+            offloader.begin_forward()
+        return sum(losses) / len(losses)
+
+    # ``steps`` counts optimizer updates; each update consumes ``accum`` clips.
+    presentations = steps * accum
+    for step in range(1, presentations + 1):
+        micro_idx = (step - 1) % accum
+        update = start_update + (step - 1) // accum
+        if full_ft and micro_idx == 0:
+            warmup_scale = min(1.0, update / warmup_updates) if warmup_updates > 0 else 1.0
+            for group, base in zip(optimizer.param_groups, base_lrs):
+                group["lr"] = base * warmup_scale
+            optimizer.begin_step()
+        if full_ft:
+            optimizer.set_step_enabled(micro_idx == accum - 1)
+
+        use_image = image_dataset is not None and rng.random() < image_prob
+        if use_image:
+            if image_cursor >= len(image_order):
+                rng.shuffle(image_order)
+                image_cursor = 0
+            clip = image_dataset[image_order[image_cursor]]
+            image_cursor += 1
+            ref = None
+        else:
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            clip = dataset[order[cursor]]
+            cursor += 1
+            ref = None if rng.random() < ref_dropout else clip["ref"].to(device)
+        if ref is not None and ref_noise_max > 0.0:
+            sigma_ref = torch.rand(1, device=device) * ref_noise_max
+            ref = flow.noisy_latent(ref.unsqueeze(0), sigma_ref, torch.randn_like(ref.unsqueeze(0)))[0][0]
+        context = empty_context.to(device) if rng.random() < cfg_dropout else clip["context"].to(device)
+        clean = clip["latents"].unsqueeze(0).to(device)
+        sigma = flow.sample_sigma(1, device)
+        noise = sample_pyoco_noise(clean.shape, pyoco_alpha, device=device, dtype=clean.dtype)
+        noisy, velocity_target = flow.noisy_latent(clean, sigma, noise)
+        if full_ft and getattr(model, "offloader", None) is not None:
+            model.offloader.begin_forward()
+        predicted = video_forward(model, noisy[0], context, flow.timestep(sigma), ref=ref)
+        loss = torch.nn.functional.mse_loss(predicted.float(), velocity_target[0].float())
+        (loss / accum).backward()
+        loss_sum += loss.item()
+        if step % accum == 0:
+            if full_ft:
+                optimizer.finish_backward()
+                if getattr(model, "offloader", None) is not None:
+                    model.offloader.offload_all()
+                optimizer.zero_grad(set_to_none=True)
+            else:
+                warmup_scale = min(1.0, update / warmup_updates) if warmup_updates > 0 else 1.0
+                for group, base in zip(optimizer.param_groups, base_lrs):
+                    group["lr"] = base * warmup_scale
+                torch.nn.utils.clip_grad_norm_(
+                    [parameter for group in optimizer.param_groups for parameter in group["params"]],
+                    grad_clip,
+                )
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+            if update % log_every == 0 or step == presentations:
+                rate = step / (time.perf_counter() - started)
+                peak = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
+                entry = {"update": update, "clips": step, "loss": round(loss_sum / accum, 5),
+                         "lr": optimizer.param_groups[0]["lr"],
+                         "io_lr": (optimizer.param_groups[1]["lr"] if len(optimizer.param_groups) > 1
+                                   else optimizer.param_groups[0]["lr"]),
+                         "sigma": round(sigma.item(), 4), "clips_per_s": round(rate, 3),
+                         "peak_gib": round(peak, 2)}
+                if val_every > 0 and update % val_every == 0:
+                    entry["val_loss"] = round(validate(), 5)
+                with log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry) + "\n")
+                logger.info("%s", entry)
+            if (save_every > 0 and update % save_every == 0) or step == presentations:
+                if full_ft:
+                    from training.weights import save_transformer
+
+                    if getattr(model, "offloader", None) is not None:
+                        model.offloader.offload_all()
+                    save_transformer(model, out / f"full_step{update:06d}.safetensors")
+                    save_transformer(model, latest)
+                else:
+                    save_video_checkpoint(model, out / f"video_lora_step{update:06d}.safetensors")
+                    save_video_checkpoint(model, latest)
+                torch.save({"optimizer": optimizer.state_dict(),
+                            "update": update,
+                            "torch_rng": torch.get_rng_state(), "rng": rng.getstate()},
+                           out / "trainer_state.pt")
+            loss_sum = 0.0
+    if full_ft:
+        optimizer.close()
+    return latest
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Train MOSS-Image video LoRA or full fine-tune.")
+    parser.add_argument("--cache", required=True, type=Path, help="video_precache output directory.")
+    parser.add_argument("--dit", required=True, type=Path, help="DiT checkpoint (bundle dir or safetensors).")
+    parser.add_argument("--out", required=True, type=Path, help="Checkpoint/log directory.")
+    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--lr", type=float, default=1e-4,
+                        help="Learning rate (for --full-ft with FusedAdafactor, typical values are 1e-5..3e-5).")
+    parser.add_argument("--io-lr", type=float, default=None,
+                        help="LR for the video I/O projections in LoRA mode (defaults to --lr).")
+    parser.add_argument("--rank", type=int, default=32)
+    parser.add_argument("--alpha", type=float, default=None, help="Defaults to rank.")
+    parser.add_argument("--accum", type=int, default=8, help="Gradient accumulation steps per optimizer update.")
+    parser.add_argument("--ref-dropout", type=float, default=0.125, help="Fraction of pure-T2V clips.")
+    parser.add_argument("--ref-noise-max", type=float, default=0.0,
+                        help="Max flow noise sigma applied to clean reference frame (0 disables).")
+    parser.add_argument("--pyoco-alpha", type=float, default=0.0,
+                        help="PYoCo temporal noise correlation factor in [0, 1] (0 = i.i.d. noise).")
+    parser.add_argument("--cfg-dropout", type=float, default=0.1, help="Fraction of empty-context clips.")
+    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient-norm clip for LoRA AdamW.")
+    parser.add_argument("--wd", type=float, default=0.01, help="Optimizer weight decay.")
+    parser.add_argument("--warmup-updates", type=int, default=150, help="Linear LR warmup length.")
+    parser.add_argument("--val-every", type=int, default=250, help="Fixed-noise validation cadence; 0 disables.")
+    parser.add_argument("--val-count", type=int, default=8, help="Validation probes count.")
+    parser.add_argument("--val-cache", type=Path, help="Held-out cache dir for validation probes.")
+    parser.add_argument("--full-ft", action="store_true",
+                        help="Full fine-tuning of all bf16 parameters using FusedAdafactor (stochastic bf16 "
+                             "rounding) and optional async block ring swapping. --resume takes a full "
+                             "checkpoint from save_transformer.")
+    parser.add_argument("--blocks-to-swap", type=int, default=42,
+                        help="Number of trailing DiT blocks to swap through the CPU/GPU ring in --full-ft.")
+    parser.add_argument("--io-init", type=Path, default=None,
+                        help="Optional aligned I/O .safetensors from video_align_vae.")
+    parser.add_argument("--image-cache", type=Path, default=None,
+                        help="Optional single-frame image cache mixed in for spatial regularization.")
+    parser.add_argument("--image-prob", type=float, default=0.0,
+                        help="Probability of drawing a sample from --image-cache on each micro-step.")
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--head-init", choices=["default", "zero"], default="default")
+    parser.add_argument("--no-checkpointing", action="store_true")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    final = train(args.cache, args.dit, args.out, steps=args.steps, lr=args.lr, rank=args.rank,
+                  alpha=args.alpha if args.alpha is not None else args.rank, accum=args.accum,
+                  ref_dropout=args.ref_dropout, cfg_dropout=args.cfg_dropout,
+                  device=torch.device(args.device), save_every=args.save_every, log_every=args.log_every,
+                  seed=args.seed, resume=args.resume, head_init=args.head_init,
+                  gradient_checkpointing=not args.no_checkpointing, io_lr=args.io_lr,
+                  grad_clip=args.grad_clip, wd=args.wd, warmup_updates=args.warmup_updates,
+                  val_every=args.val_every, val_count=args.val_count, val_cache=args.val_cache,
+                  full_ft=args.full_ft, blocks_to_swap=args.blocks_to_swap,
+                  pyoco_alpha=args.pyoco_alpha, ref_noise_max=args.ref_noise_max,
+                  io_init=args.io_init, image_cache=args.image_cache, image_prob=args.image_prob)
+    logger.info("final checkpoint: %s", final)
+
+
+if __name__ == "__main__":
+    main()

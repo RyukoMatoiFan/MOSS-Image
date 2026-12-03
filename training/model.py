@@ -681,6 +681,7 @@ class MOSSImageTransformer(nn.Module):
 
         swap_boundary = len(self.layers) - getattr(self, "blocks_to_swap", 0)
         block_swap_manager = getattr(self, "block_swap_manager", None)
+        ring_offloader = getattr(self, "offloader", None)
         streamed = [index for index in range(swap_boundary, len(self.layers)) if index not in skipped]
         streamed_position = {index: position for position, index in enumerate(streamed)}
         checkpointed = _checkpointed_layer_indices(len(self.layers), self.checkpoint_fraction)
@@ -688,7 +689,30 @@ class MOSSImageTransformer(nn.Module):
             if layer_index in skipped:
                 continue
             inputs = (tokens, rope, modulation) if cu_seqlens is None else (tokens, rope, modulation, cu_seqlens)
-            if block_swap_manager is not None and layer_index >= swap_boundary:
+            if ring_offloader is not None:
+                # Video ring offloader + gradient checkpointing: the forward
+                # does NOT save weights (checkpoint discards them), so the ring
+                # may reuse slots freely. At backward recompute time the block
+                # must be re-loaded — hence ensure_loaded INSIDE the checkpoint
+                # function, plus prefetch of the previous block (backward runs
+                # in reverse). Ring mode therefore REQUIRES checkpointing.
+                ring_offloader.ensure_loaded(layer_index)
+                ring_offloader.prefetch(layer_index + 1)
+                if self.gradient_checkpointing and self.training:
+                    def run_block(*args, _idx=layer_index, _layer=layer, _off=ring_offloader):
+                        _off.ensure_loaded(_idx)
+                        return _layer(*args)
+                    tokens = checkpoint(run_block, *inputs, use_reentrant=False)
+                elif not self.training:
+                    # Eval/validation: no gradients, no checkpointing needed,
+                    # just run the block with weights loaded on GPU.
+                    tokens = layer(*inputs)
+                else:
+                    raise ValueError(
+                        "video ring offloader requires gradient checkpointing "
+                        "(without it autograd saves block weights at forward and "
+                        "the ring overwrites them)")
+            elif block_swap_manager is not None and layer_index >= swap_boundary:
                 position = streamed_position[layer_index]
                 forward_prefetch = streamed[position + 1] if position + 1 < len(streamed) else None
                 backward_prefetch = streamed[position - 1] if position else None
