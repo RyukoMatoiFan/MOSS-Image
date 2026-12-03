@@ -39,3 +39,5 @@ github_ssh_public_key.txt
 
 # Private project handoff notes
 /HANDOFF.md
+/.private/
+/cache/
