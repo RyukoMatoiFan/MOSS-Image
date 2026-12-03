@@ -21,7 +21,7 @@ train = ["PyYAML>=6"]
 
 [tool.setuptools]
 license-files = ["LICENSE", "LICENSES/*.txt"]
-py-modules = ["inference_runtime", "mps_runtime", "gradio_app", "gradio_presets"]
+py-modules = ["inference_runtime", "mps_runtime", "memory_offload", "gradio_app", "gradio_presets"]
 packages = ["assets", "training"]
 include-package-data = false
 
