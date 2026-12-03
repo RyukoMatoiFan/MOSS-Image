@@ -103,6 +103,15 @@ def resolve_text_encoder_weights(bundle: Path) -> Path | None:
     return next(iter(sorted(Path(bundle, "text_encoders").glob("*.safetensors"))), None)
 
 
+def resolve_flux_vae_weights(vae_dir: Path) -> Path | None:
+    """Return a Comfy single-file FLUX.2 VAE safetensors when Diffusers weights are absent."""
+
+    directory = Path(vae_dir)
+    if (directory / "diffusion_pytorch_model.safetensors").is_file() or (directory / "diffusion_pytorch_model.bin").is_file():
+        return None
+    return next(iter(sorted(directory.glob("*.safetensors"))), None)
+
+
 def inspect_checkpoint_latent_channels(path: Path) -> int | None:
     """Inspect ``final_linear_video.weight`` output width in a DiT checkpoint header."""
 

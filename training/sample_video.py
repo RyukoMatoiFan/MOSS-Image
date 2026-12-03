@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 
 from training.video_model import (
+    resolve_flux_vae_weights,
     inspect_checkpoint_latent_channels,
     load_video_checkpoint,
     resolve_text_encoder_weights,
@@ -214,7 +215,7 @@ def main(argv: list[str] | None = None) -> None:
         from training.vae import load_vae
 
         _, _, vae_path = bundle_paths(args.bundle)
-        vae = load_vae(vae_path, device)
+        vae = load_vae(vae_path, device, weights_path=resolve_flux_vae_weights(vae_path))
         mean = std = None
     else:
         vae = load_wan_vae(ensure_wan_vae(args.vae_dir, args.models_dir), device)

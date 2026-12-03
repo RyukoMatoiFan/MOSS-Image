@@ -145,6 +145,7 @@ def _collect_paired_tokens(
     from training.latents import fit_dimensions
     from training.text import bundle_paths
     from training.vae import load_vae
+    from training.video_model import resolve_flux_vae_weights
     from training.video_vae_wrapper import encode_clip, latent_statistics, load_wan_vae, normalize_latents, pack_video_latents
     from training.video_windows import decode_window, probe_clip
 
@@ -179,7 +180,7 @@ def _collect_paired_tokens(
         raise RuntimeError("No valid images or video frames found for VAE alignment.")
 
     _, _, flux_vae_path = bundle_paths(bundle)
-    flux_vae = load_vae(flux_vae_path, device)
+    flux_vae = load_vae(flux_vae_path, device, weights_path=resolve_flux_vae_weights(flux_vae_path))
     flux_tokens: list[torch.Tensor] = []
     try:
         for frame in frames_rgb:

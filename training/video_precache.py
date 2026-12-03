@@ -33,7 +33,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from training.video_model import resolve_text_encoder_weights
+from training.video_model import resolve_flux_vae_weights, resolve_text_encoder_weights
 from training.video_vae_wrapper import (
     encode_clip, ensure_wan_vae, latent_statistics, load_wan_vae, normalize_latents, pack_video_latents,
 )
@@ -96,7 +96,7 @@ def precache_videos(
         mean, std = latent_statistics(vae, device)
         latent_channels = 64
     else:
-        vae = load_vae(vae_path, device)
+        vae = load_vae(vae_path, device, weights_path=resolve_flux_vae_weights(vae_path))
         mean = std = None
         latent_channels = 128
     rng = random.Random(seed)

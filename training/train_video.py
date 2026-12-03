@@ -395,6 +395,10 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 )
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+            if device.type == "cuda" and (
+                torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) > 2 * 2**30
+            ):
+                torch.cuda.empty_cache()
             if update % log_every == 0 or step == presentations:
                 rate = step / (time.perf_counter() - started)
                 peak = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0

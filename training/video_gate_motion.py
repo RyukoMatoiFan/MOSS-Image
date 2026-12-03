@@ -27,6 +27,7 @@ import torch
 
 from training.sample_video import decode_to_frames, sample_video, save_video
 from training.video_model import (
+    resolve_flux_vae_weights,
     inspect_checkpoint_latent_channels,
     load_video_checkpoint,
     resolve_text_encoder_weights,
@@ -185,7 +186,7 @@ def run_gate_sample(adapter: Path | None, out: Path, *, dit: Path, bundle: Path,
     if resolved_vae == "flux2":
         from training.vae import load_vae
 
-        vae = load_vae(vae_path, device)
+        vae = load_vae(vae_path, device, weights_path=resolve_flux_vae_weights(vae_path))
         mean = std = None
     else:
         vae = load_wan_vae(ensure_wan_vae(vae_dir, models_dir), device)
