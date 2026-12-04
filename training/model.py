@@ -261,10 +261,13 @@ class Block(nn.Module):
         rope: torch.Tensor,
         modulation: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch to the eager or shared compiled block core."""
 
-        return model_performance_context(self).call_block(self, tokens, rope, modulation, cu_seqlens)
+        if token_indices is None:
+            return model_performance_context(self).call_block(self, tokens, rope, modulation, cu_seqlens)
+        return model_performance_context(self).call_block(self, tokens, rope, modulation, cu_seqlens, token_indices)
 
     def _forward_impl(
         self,
@@ -272,13 +275,14 @@ class Block(nn.Module):
         rope: torch.Tensor,
         modulation: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run attention and the gated feed-forward on one sample.
 
         Args:
             tokens: ``[1, seq, dim]`` target, reference, and text tokens.
             rope: ``[1, seq, head_dim]``.
-            modulation: ``[1, 6, dim]`` shared across the sequence.
+            modulation: ``[1, 6, dim]`` shared across the sequence, or ``[K, 6, dim]`` with ``token_indices``.
 
         Returns:
             ``[1, seq, dim]``.
@@ -287,7 +291,7 @@ class Block(nn.Module):
         if modulation.ndim != 3 or modulation.shape[1] != 6:
             raise ValueError("modulation must be [samples, 6, dim].")
         shift_attn, scale_attn, gate_attn, shift_ffn, scale_ffn, gate_ffn = modulation.unbind(1)
-        sample_indices = _modulation_sample_indices(modulation, tokens, cu_seqlens)
+        sample_indices = _modulation_sample_indices(modulation, tokens, cu_seqlens, token_indices)
         hidden = self.norm1(tokens)
         hidden = hidden * (1 + _condition_for_tokens(scale_attn, sample_indices))
         hidden = hidden + _condition_for_tokens(shift_attn, sample_indices)
@@ -676,6 +680,7 @@ class MOSSImageTransformer(nn.Module):
         modulation: torch.Tensor,
         skipped: frozenset[int],
         cu_seqlens: torch.Tensor | None = None,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run joint blocks with swapping and selective checkpointing."""
 
@@ -688,7 +693,12 @@ class MOSSImageTransformer(nn.Module):
         for layer_index, layer in enumerate(self.layers):
             if layer_index in skipped:
                 continue
-            inputs = (tokens, rope, modulation) if cu_seqlens is None else (tokens, rope, modulation, cu_seqlens)
+            if token_indices is not None:
+                inputs = (tokens, rope, modulation, cu_seqlens, token_indices)
+            elif cu_seqlens is None:
+                inputs = (tokens, rope, modulation)
+            else:
+                inputs = (tokens, rope, modulation, cu_seqlens)
             if ring_offloader is not None:
                 # Video ring offloader + gradient checkpointing: the forward
                 # does NOT save weights (checkpoint discards them), so the ring
@@ -775,9 +785,12 @@ def _modulation_sample_indices(
     modulation: torch.Tensor,
     tokens: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
+    token_indices: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Map packed token positions to their per-sample modulation row."""
 
+    if token_indices is not None:
+        return token_indices
     if modulation.shape[0] == tokens.shape[0]:
         return None
     if tokens.shape[0] != 1 or cu_seqlens is None or modulation.shape[0] != cu_seqlens.numel() - 1:

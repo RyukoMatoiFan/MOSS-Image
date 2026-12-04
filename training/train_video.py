@@ -143,7 +143,9 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
           val_cache: Path | None = None, full_ft: bool = False,
           blocks_to_swap: int = 42, pyoco_alpha: float = 0.0,
           ref_noise_max: float = 0.0, io_init: Path | None = None,
-          image_cache: Path | None = None, image_prob: float = 0.0) -> Path:
+          image_cache: Path | None = None, image_prob: float = 0.0,
+          flow_mu: float = -1.09, flow_cutoff: float = 0.95,
+          i2v_mode: str = "ref") -> Path:
     """Run LoRA or full fine-tuning (FFT); returns the final checkpoint path.
 
     ``full_ft`` trains all bf16 parameters with :class:`FusedAdafactor`
@@ -217,7 +219,7 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             model.offloader = None
             model.to(device)
         model.train()
-        accum_device = "cpu" if (accum > 1 and device.type == "cuda") else "device"
+        accum_device = "cpu" if (accum > 1 and device.type == "cuda" and use_ring_offload) else "device"
         optimizer = FusedAdafactor(
             model.named_parameters(),
             lr=lr,
@@ -253,7 +255,7 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         ], lr=lr, weight_decay=wd)
         base_lrs = [group["lr"] for group in optimizer.param_groups]
 
-    flow = FlowMatcher()
+    flow = FlowMatcher(mu=flow_mu, cutoff=flow_cutoff)
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "train_log.jsonl"
     rng = random.Random(seed)
@@ -329,9 +331,13 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 probe_sigma = torch.tensor([sigma_val], device=device, dtype=torch.float32)
                 noisy, target = flow.noisy_latent(clean, probe_sigma, noise_dev)
                 predicted = video_forward(
-                    model, noisy[0], probe_ctx, flow.timestep(probe_sigma), ref=probe_ref
+                    model, noisy[0], probe_ctx, flow.timestep(probe_sigma), ref=probe_ref,
+                    i2v_mode=i2v_mode,
                 )
-                losses.append(torch.nn.functional.mse_loss(predicted.float(), target[0].float()).item())
+                if i2v_mode == "inplace" and probe_ref is not None and predicted.shape[0] > 1:
+                    losses.append(torch.nn.functional.mse_loss(predicted[1:].float(), target[0, 1:].float()).item())
+                else:
+                    losses.append(torch.nn.functional.mse_loss(predicted.float(), target[0].float()).item())
         model.train()
         if offloader is not None:
             offloader.begin_forward()
@@ -365,9 +371,11 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             clip = dataset[order[cursor]]
             cursor += 1
             ref = None if rng.random() < ref_dropout else clip["ref"].to(device)
+        ref_timestep = None
         if ref is not None and ref_noise_max > 0.0:
             sigma_ref = torch.rand(1, device=device) * ref_noise_max
             ref = flow.noisy_latent(ref.unsqueeze(0), sigma_ref, torch.randn_like(ref.unsqueeze(0)))[0][0]
+            ref_timestep = flow.timestep(sigma_ref)
         context = empty_context.to(device) if rng.random() < cfg_dropout else clip["context"].to(device)
         clean = clip["latents"].unsqueeze(0).to(device)
         sigma = flow.sample_sigma(1, device)
@@ -375,8 +383,14 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         noisy, velocity_target = flow.noisy_latent(clean, sigma, noise)
         if full_ft and getattr(model, "offloader", None) is not None:
             model.offloader.begin_forward()
-        predicted = video_forward(model, noisy[0], context, flow.timestep(sigma), ref=ref)
-        loss = torch.nn.functional.mse_loss(predicted.float(), velocity_target[0].float())
+        predicted = video_forward(
+            model, noisy[0], context, flow.timestep(sigma), ref=ref,
+            i2v_mode=i2v_mode, ref_timestep=ref_timestep,
+        )
+        if i2v_mode == "inplace" and ref is not None and predicted.shape[0] > 1:
+            loss = torch.nn.functional.mse_loss(predicted[1:].float(), velocity_target[0, 1:].float())
+        else:
+            loss = torch.nn.functional.mse_loss(predicted.float(), velocity_target[0].float())
         (loss / accum).backward()
         loss_sum += loss.item()
         if step % accum == 0:
@@ -448,10 +462,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--alpha", type=float, default=None, help="Defaults to rank.")
     parser.add_argument("--accum", type=int, default=8, help="Gradient accumulation steps per optimizer update.")
     parser.add_argument("--ref-dropout", type=float, default=0.125, help="Fraction of pure-T2V clips.")
+    parser.add_argument("--i2v-mode", choices=["ref", "inplace"], default="ref",
+                        help="'ref' appends r=1 edit grid; 'inplace' pins frame 0 at r=0 with per-frame timestep.")
     parser.add_argument("--ref-noise-max", type=float, default=0.0,
                         help="Max flow noise sigma applied to clean reference frame (0 disables).")
     parser.add_argument("--pyoco-alpha", type=float, default=0.0,
                         help="PYoCo temporal noise correlation factor in [0, 1] (0 = i.i.d. noise).")
+    parser.add_argument("--flow-mu", type=float, default=-1.09,
+                        help="Logit-normal mean for FlowMatcher (more negative shifts toward higher sigma).")
+    parser.add_argument("--flow-cutoff", type=float, default=0.95,
+                        help="Upper truncation cutoff for FlowMatcher in (0, 1].")
     parser.add_argument("--cfg-dropout", type=float, default=0.1, help="Fraction of empty-context clips.")
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=10)
@@ -490,7 +510,8 @@ def main(argv: list[str] | None = None) -> None:
                   val_every=args.val_every, val_count=args.val_count, val_cache=args.val_cache,
                   full_ft=args.full_ft, blocks_to_swap=args.blocks_to_swap,
                   pyoco_alpha=args.pyoco_alpha, ref_noise_max=args.ref_noise_max,
-                  io_init=args.io_init, image_cache=args.image_cache, image_prob=args.image_prob)
+                  io_init=args.io_init, image_cache=args.image_cache, image_prob=args.image_prob,
+                  flow_mu=args.flow_mu, flow_cutoff=args.flow_cutoff, i2v_mode=args.i2v_mode)
     logger.info("final checkpoint: %s", final)
 
 

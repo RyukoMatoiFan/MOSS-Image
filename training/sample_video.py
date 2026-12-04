@@ -93,25 +93,39 @@ def sample_video(model, prompt_context: torch.Tensor, empty_context: torch.Tenso
                  *, frames: int, grid: int, steps: int = 50, cfg: float = 3.0,
                  shift: float = 5.0, skip_layers: tuple[int, ...] = (),
                  ref: torch.Tensor | None = None, seed: int = 0,
+                 pyoco_alpha: float = 0.0, i2v_mode: str = "ref",
                  device: torch.device) -> torch.Tensor:
     """Euler-sample packed video latents ``[Lt, C, grid, grid]``."""
 
+    from training.train_video import sample_pyoco_noise
+
     latent_frames = frames if model.latent_channels == 128 else 1 + (frames - 1) // 4
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    x = torch.randn(latent_frames, model.latent_channels, grid, grid,
-                    generator=generator).to(device, torch.bfloat16)
+    x = sample_pyoco_noise(
+        (latent_frames, model.latent_channels, grid, grid),
+        pyoco_alpha,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        generator=generator,
+    ).to(device, torch.bfloat16)
+    use_inplace = ref is not None and i2v_mode == "inplace"
+    if use_inplace:
+        x[0] = ref.to(device=device, dtype=x.dtype)
     sigmas = build_video_sigmas(steps, shift).to(device)
     for index in range(len(sigmas) - 1):
         sigma, nxt = float(sigmas[index]), float(sigmas[index + 1])
         timestep = torch.tensor([1000.0 * sigma], device=device)
-        positive = video_forward(model, x, prompt_context, timestep, ref=ref)
+        positive = video_forward(model, x, prompt_context, timestep, ref=ref, i2v_mode=i2v_mode)
         if cfg == 1.0 and not skip_layers:
             velocity = positive
         else:
             negative = video_forward(model, x, empty_context, timestep, ref=ref,
-                                     skip_layers=list(skip_layers))
+                                     skip_layers=list(skip_layers), i2v_mode=i2v_mode)
             velocity = negative + cfg * (positive - negative)
-        x = x + (nxt - sigma) * velocity.to(x.dtype)
+        if use_inplace:
+            x[1:] = x[1:] + (nxt - sigma) * velocity[1:].to(x.dtype)
+        else:
+            x = x + (nxt - sigma) * velocity.to(x.dtype)
     return x
 
 
@@ -171,9 +185,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, default=3.0)
     parser.add_argument("--shift", type=float, default=5.0, help="Inference sigma schedule shift.")
+    parser.add_argument("--pyoco-alpha", type=float, default=0.0,
+                        help="Correlated initial noise alpha matching training --pyoco-alpha.")
     parser.add_argument("--skip", type=int, nargs="*", default=[],
                         help="SLG skip layers. Empty by default (plain CFG).")
     parser.add_argument("--init-image", type=Path, help="Optional first frame for I2V.")
+    parser.add_argument("--i2v-mode", choices=["ref", "inplace"], default="ref",
+                        help="I2V conditioning mode matching training.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
@@ -227,7 +245,8 @@ def main(argv: list[str] | None = None) -> None:
                               vae_kind=vae_kind, mean=mean, std=std)
     latents = sample_video(model, prompt_context, empty_context, frames=args.frames, grid=grid,
                            steps=args.steps, cfg=args.cfg, shift=args.shift,
-                           skip_layers=tuple(args.skip), ref=ref, seed=args.seed, device=device)
+                           skip_layers=tuple(args.skip), ref=ref, seed=args.seed,
+                           pyoco_alpha=args.pyoco_alpha, i2v_mode=args.i2v_mode, device=device)
     frames = decode_to_frames(latents, vae, mean, std, vae_kind=vae_kind)
     save_video(frames, args.out)
     logger.info("saved %s (%d frames, %dx%d)", args.out, frames.shape[0], frames.shape[-1], frames.shape[-2])

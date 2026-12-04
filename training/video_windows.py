@@ -50,19 +50,51 @@ def motion_score(frames: torch.Tensor) -> float:
     return float(diffs.mean())
 
 
-def decode_window(path: Path, start: int, frames: int, width: int, height: int) -> torch.Tensor:
-    """Decode ``frames`` frames from ``start`` and resize to ``width x height``.
+def has_shot_cut(frames: torch.Tensor, max_cut_ratio: float, min_cut_diff: float = 0.24) -> bool:
+    """Detect an abrupt shot cut inside a window (``frames`` in ``[-1, 1]``).
+
+    Flags a window when the largest consecutive frame delta exceeds both
+    ``min_cut_diff`` (~0.12 in ``[0, 1]`` pixel space) and ``max_cut_ratio``
+    times the median consecutive delta.
+    """
+
+    if frames.shape[0] < 3 or max_cut_ratio <= 0:
+        return False
+    diffs = (frames[1:] - frames[:-1]).abs().mean(dim=(1, 2, 3))
+    peak = float(diffs.max())
+    if peak <= min_cut_diff:
+        return False
+    baseline = max(float(diffs.median()), 0.02)
+    return peak > max_cut_ratio * baseline
+
+
+def start_luma(frames: torch.Tensor) -> float:
+    """Mean brightness of the first frame mapped from ``[-1, 1]`` to ``[0, 1]``."""
+
+    if frames.shape[0] < 1:
+        return 0.0
+    return float((frames[0].mean().item() + 1.0) * 0.5)
+
+
+def decode_window(
+    path: Path, start: int, frames: int, width: int, height: int, *, frame_stride: int = 1
+) -> torch.Tensor:
+    """Decode ``frames`` frames from ``start`` spaced by ``frame_stride`` and resize.
 
     Returns ``[T, 3, H, W]`` float in ``[-1, 1]``.
     """
 
     import decord
 
+    if frame_stride < 1:
+        raise ValueError(f"frame_stride must be >= 1, got {frame_stride}")
     reader = decord.VideoReader(str(path), num_threads=2)
     total = len(reader)
-    if start < 0 or start + frames > total:
-        raise ValueError(f"Window [{start}, {start + frames}) outside clip of {total} frames: {path}")
-    batch = reader.get_batch(list(range(start, start + frames))).asnumpy()  # [T, H, W, 3] uint8
+    span = 1 + (frames - 1) * frame_stride if frames > 0 else 0
+    if start < 0 or start + span > total:
+        raise ValueError(f"Window [{start}, {start + span}) outside clip of {total} frames: {path}")
+    indices = [start + i * frame_stride for i in range(frames)]
+    batch = reader.get_batch(indices).asnumpy()  # [T, H, W, 3] uint8
     tensor = torch.from_numpy(batch).permute(0, 3, 1, 2).float() / 127.5 - 1.0
     if tensor.shape[-2:] != (height, width):
         tensor = torch.nn.functional.interpolate(
@@ -73,7 +105,9 @@ def decode_window(path: Path, start: int, frames: int, width: int, height: int) 
 
 def sample_windows(path: Path, *, frames: int = 13, max_pixels: int, windows_per_clip: int = 2,
                    static_threshold: float = 0.005, rng: random.Random | None = None,
-                   min_frames: int | None = None, keep_static: bool = False) -> list[Window]:
+                   min_frames: int | None = None, keep_static: bool = False,
+                   frame_stride: int = 1, max_cut_ratio: float | None = None,
+                   min_start_luma: float = 0.0) -> list[Window]:
     """Sample random windows from one clip, filtering by motion.
 
     Args:
@@ -90,24 +124,32 @@ def sample_windows(path: Path, *, frames: int = 13, max_pixels: int, windows_per
         rng: Seeded RNG for reproducible window starts.
         min_frames: Clips shorter than this are skipped entirely.
         keep_static: Invert the filter — keep only quasi-static windows.
+        frame_stride: Source-frame step between consecutive sampled frames (>= 1).
 
     Returns:
         Selected windows (may be fewer than requested, possibly none).
     """
 
+    if frame_stride < 1:
+        raise ValueError(f"frame_stride must be >= 1, got {frame_stride}")
     rng = rng or random.Random()
     total, src_width, src_height, _ = probe_clip(path)
-    needed = min_frames or frames
+    span = 1 + (frames - 1) * frame_stride if frames > 0 else 0
+    needed = max(min_frames or 0, span)
     if total < needed:
         return []
     width, height = fit_dimensions(src_width, src_height, max_pixels)
     results: list[Window] = []
-    last_start = total - frames
+    last_start = total - span
     for _ in range(windows_per_clip):
         start = rng.randint(0, max(last_start, 0))
-        tensor = decode_window(path, start, frames, width, height)
+        tensor = decode_window(path, start, frames, width, height, frame_stride=frame_stride)
         score = motion_score(tensor)
         if frames >= 2 and (score < static_threshold) != keep_static:
             continue  # single-frame windows are the image-warmup corpus — no motion filter
+        if max_cut_ratio is not None and has_shot_cut(tensor, max_cut_ratio):
+            continue
+        if min_start_luma > 0.0 and start_luma(tensor) < min_start_luma:
+            continue
         results.append(Window(frames=tensor, start=start, height=height, width=width, motion=score))
     return results

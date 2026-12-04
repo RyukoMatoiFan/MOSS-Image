@@ -230,7 +230,10 @@ def count_video_tokens(frames: int, height: int, width: int, text_length: int, h
 
 def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, timestep: torch.Tensor,
                   ref: torch.Tensor | None = None,
-                  skip_layers: list[int] | tuple[int, ...] | None = None) -> torch.Tensor:
+                  skip_layers: list[int] | tuple[int, ...] | None = None,
+                  *,
+                  i2v_mode: str = "ref",
+                  ref_timestep: torch.Tensor | None = None) -> torch.Tensor:
     """Predict per-frame velocities for one clip.
 
     Args:
@@ -238,16 +241,22 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
         noisy: ``[T, C, h, w]`` noisy packed latents (C = model.latent_channels).
         context: Text states ``[seq, text_dim]`` for this clip.
         timestep: Scalar or 1-element DiT timestep (``1000 * sigma``).
-        ref: Optional clean first latent frame ``[C, h, w]`` (I2V conditioning).
+        ref: Optional clean (or lightly noise-augmented) first latent frame ``[C, h, w]``.
         skip_layers: Joint blocks to skip (SLG); empty during training.
+        i2v_mode: ``"ref"`` appends ``ref`` as an ``r=1`` edit grid (legacy);
+            ``"inplace"`` replaces frame 0 in place at ``r=0, t=text_length`` with
+            its own modulation timestep (``ref_timestep``, default 0.0), avoiding
+            ``r=1`` copy-ghosting and matching Wan 2.2 TI2V / Diffusion Forcing.
+        ref_timestep: Optional scalar/1-element timestep for frame 0 in ``"inplace"`` mode.
 
     Returns:
         Velocity ``[T, C, h, w]`` for every target frame.
     """
 
-    
     from training.model import _linear_dtype, _project_video, _validate_skip_layers, rope_phases
 
+    if i2v_mode not in {"ref", "inplace"}:
+        raise ValueError(f"i2v_mode must be 'ref' or 'inplace', got {i2v_mode!r}.")
     if noisy.ndim != 4 or noisy.shape[1] != model.latent_channels:
         raise ValueError(f"noisy must be [T, {model.latent_channels}, h, w], got {tuple(noisy.shape)}.")
     frames, channels, height, width = noisy.shape
@@ -255,27 +264,51 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
     has_ref = ref is not None
     if has_ref and (ref.ndim != 3 or ref.shape != (channels, height, width)):
         raise ValueError(f"ref must be [{channels}, {height}, {width}] to match the frames.")
+    use_inplace = has_ref and i2v_mode == "inplace"
+    append_ref = has_ref and i2v_mode == "ref"
     text_length = context.shape[0]
-    grids = [(0, height, width)] * frames + ([(1, height, width)] if has_ref else [])
-    times = frame_times_a2(frames, text_length, 1 if has_ref else 0)
+    grids = [(0, height, width)] * frames + ([(1, height, width)] if append_ref else [])
+    times = frame_times_a2(frames, text_length, 1 if append_ref else 0)
     coordinates = rope_coordinates_video(grids, text_length, noisy.device, times)
     rope = rope_phases(coordinates, model.rope.bands)
-    pieces = [_project_video(model.video_embedder, frame.unsqueeze(0)) for frame in noisy]
-    if has_ref:
+    pieces = [
+        _project_video(model.video_embedder, (ref if (use_inplace and idx == 0) else frame).unsqueeze(0))
+        for idx, frame in enumerate(noisy)
+    ]
+    if append_ref:
         pieces.append(_project_video(model.video_embedder, ref.unsqueeze(0)))
     # I/O may train in fp32 while the backbone is bf16: align embedder outputs
     # with the text dtype so the joint sequence stays single-dtype.
     video = torch.cat(pieces, 1).to(context.dtype)
     rope = rope.to(video.dtype)
-    modulation, head = model._time_conditions(timestep, 1, noisy.device)
+    if use_inplace:
+        ts_main = timestep.reshape(1).to(device=noisy.device, dtype=torch.float32)
+        ts_ref = (
+            torch.zeros(1, device=noisy.device, dtype=torch.float32)
+            if ref_timestep is None
+            else ref_timestep.reshape(1).to(device=noisy.device, dtype=torch.float32)
+        )
+        modulation, head = model._time_conditions(torch.cat((ts_ref, ts_main), 0), 2, noisy.device)
+        frame_tokens = height * width
+        token_indices = torch.ones(video.shape[1] + text_length, device=noisy.device, dtype=torch.long)
+        token_indices[:frame_tokens] = 0
+    else:
+        modulation, head = model._time_conditions(timestep, 1, noisy.device)
+        token_indices = None
     text = model.text_embedder(context.unsqueeze(0), rope[:, video.shape[1]:])
     tokens = torch.cat((video, text), 1)
     if model.training and not tokens.requires_grad:
         tokens.requires_grad_(True)
-    tokens = model._run_layers(tokens, rope, modulation, skipped)
+    tokens = model._run_layers(tokens, rope, modulation, skipped, token_indices=token_indices)
     target_tokens = frames * height * width
     predicted = model.final_norm_video(tokens[:, :target_tokens].to(model.final_norm_video.weight.dtype))
-    predicted = predicted * (1 + head[:, 1, None]) + head[:, 0, None]
+    if use_inplace:
+        head_idx = token_indices[:target_tokens]
+        h_shift = head[:, 0].index_select(0, head_idx).unsqueeze(0)
+        h_scale = head[:, 1].index_select(0, head_idx).unsqueeze(0)
+        predicted = predicted * (1 + h_scale) + h_shift
+    else:
+        predicted = predicted * (1 + head[:, 1, None]) + head[:, 0, None]
     predicted = model.final_linear_video(predicted.to(_linear_dtype(model.final_linear_video)))
     return (predicted.transpose(1, 2).reshape(channels, frames, height, width)
             .permute(1, 0, 2, 3))

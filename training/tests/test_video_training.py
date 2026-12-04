@@ -444,3 +444,74 @@ def test_train_mixed_image_cache_regularization(tmp_path: Path) -> None:
     )
     assert latest.is_file()
     assert (out_dir / "video_lora_step000002.safetensors").is_file()
+
+
+def test_shot_cut_and_start_luma_filters() -> None:
+    from training.video_windows import has_shot_cut, start_luma
+
+    smooth = torch.linspace(-0.2, 0.2, 9).view(9, 1, 1, 1).expand(9, 3, 8, 8).clone()
+    assert not has_shot_cut(smooth, max_cut_ratio=3.0)
+    assert abs(start_luma(smooth) - 0.4) < 1e-5
+
+    cut = smooth.clone()
+    cut[4:] = 0.9
+    assert has_shot_cut(cut, max_cut_ratio=3.0)
+
+    dark = torch.full((4, 3, 8, 8), -0.95)
+    assert start_luma(dark) < 0.05
+
+
+def test_sample_video_pyoco_alpha_matches_training_prior() -> None:
+    from training.sample_video import sample_video
+
+    model = _tiny_video_dit(latent_channels=128)
+    model.eval()
+    pos = torch.randn(4, 16, dtype=torch.bfloat16)
+    neg = torch.zeros(4, 16, dtype=torch.bfloat16)
+    out_iid = sample_video(model, pos, neg, frames=4, grid=2, steps=1, cfg=1.0,
+                           pyoco_alpha=0.0, seed=7, device=torch.device("cpu"))
+    out_corr = sample_video(model, pos, neg, frames=4, grid=2, steps=1, cfg=1.0,
+                            pyoco_alpha=0.8, seed=7, device=torch.device("cpu"))
+    assert out_iid.shape == (4, 128, 2, 2)
+    assert out_corr.shape == (4, 128, 2, 2)
+    assert not torch.equal(out_iid, out_corr)
+
+
+def test_train_video_custom_flow_shift(tmp_path: Path) -> None:
+    from training.flow import FlowMatcher
+
+    default_flow = FlowMatcher()
+    shifted_flow = FlowMatcher(mu=-1.7, cutoff=0.995)
+    gen1 = torch.Generator().manual_seed(0)
+    gen2 = torch.Generator().manual_seed(0)
+    s_default = default_flow.sample_sigma(512, torch.device("cpu"), generator=gen1)
+    s_shifted = shifted_flow.sample_sigma(512, torch.device("cpu"), generator=gen2)
+    assert float(s_shifted.mean()) > float(s_default.mean()) + 0.04
+
+
+def test_inplace_i2v_forward_sampling_and_train(tmp_path: Path) -> None:
+    from training.sample_video import sample_video
+
+    model = _tiny_video_dit(latent_channels=128)
+    model.eval()
+    pos = torch.randn(4, 16, dtype=torch.bfloat16)
+    neg = torch.zeros(4, 16, dtype=torch.bfloat16)
+    ref = torch.randn(128, 2, 2, dtype=torch.bfloat16)
+    out = sample_video(model, pos, neg, frames=4, grid=2, steps=2, cfg=2.0,
+                       ref=ref, seed=3, i2v_mode="inplace", device=torch.device("cpu"))
+    assert out.shape == (4, 128, 2, 2)
+    assert torch.equal(out[0], ref)
+
+    dit_path = tmp_path / "base.safetensors"
+    save_transformer(model, dit_path)
+    cache_dir = tmp_path / "cache"
+    _write_synthetic_cache(cache_dir, latent_channels=128, frames=3, num_clips=2)
+    latest = train(
+        cache_dir, dit_path, tmp_path / "out",
+        steps=2, lr=1e-4, rank=4, alpha=4.0, accum=1,
+        ref_dropout=0.0, cfg_dropout=0.0, device=torch.device("cpu"),
+        save_every=2, log_every=1, seed=0, resume=None, head_init="default",
+        gradient_checkpointing=False, warmup_updates=1, val_every=2, val_count=1,
+        full_ft=True, blocks_to_swap=0, i2v_mode="inplace", ref_noise_max=0.05,
+    )
+    assert latest.is_file()

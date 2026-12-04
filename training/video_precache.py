@@ -73,11 +73,14 @@ def precache_videos(
     *,
     vae_kind: str = "wan",
     frames: int = 13,
+    frame_stride: int = 1,
     windows_per_clip: int = 2,
     static_threshold: float = 0.005,
     limit: int = 0,
     seed: int = 0,
     keep_static: bool = False,
+    max_cut_ratio: float | None = None,
+    min_start_luma: float = 0.0,
 ) -> None:
     """Encode manifest clips into ``output`` (latents phase, no text yet)."""
 
@@ -108,11 +111,16 @@ def precache_videos(
             if video.suffix.lower() not in _VIDEO_SUFFIXES or not video.is_file():
                 logger.warning("skipping missing clip %s", video)
                 continue
-            windows = sample_windows(
-                video, frames=frames, max_pixels=resolution * resolution,
-                windows_per_clip=windows_per_clip, static_threshold=static_threshold, rng=rng,
-                keep_static=keep_static,
-            )
+            try:
+                windows = sample_windows(
+                    video, frames=frames, max_pixels=resolution * resolution,
+                    windows_per_clip=windows_per_clip, static_threshold=static_threshold, rng=rng,
+                    keep_static=keep_static, frame_stride=frame_stride,
+                    max_cut_ratio=max_cut_ratio, min_start_luma=min_start_luma,
+                )
+            except Exception as exc:
+                logger.warning("skipping unreadable clip %s: %s", video, exc)
+                continue
             for window_index, window in enumerate(windows):
                 if vae_kind == "wan":
                     latents = encode_clip(vae, window.frames.to(device).permute(0, 2, 3, 1))
@@ -126,6 +134,7 @@ def precache_videos(
                 (output / f"{name}.json").write_text(json.dumps({
                     "file": name, "prompt": str(job["prompt"]), "source": str(video),
                     "window_start": window.start, "frames": window.num_frames,
+                    "frame_stride": frame_stride,
                     "latent_frames": int(packed.shape[0]), "latent_channels": latent_channels,
                     "vae": vae_kind, "height": window.height, "width": window.width,
                     "motion": round(window.motion, 6),
@@ -135,7 +144,8 @@ def precache_videos(
                     "latent_channels": latent_channels, "height": window.height,
                     "width": window.width, "frames": window.num_frames,
                 })
-            logger.info("encoded clip %s/%s (%d windows)", index + 1, len(jobs), len(windows))
+            if (index + 1) % 100 == 0 or index + 1 == len(jobs):
+                logger.info("encoded clip %s/%s (total windows=%d)", index + 1, len(jobs), len(rows))
     finally:
         del vae
         if device.type == "cuda":
@@ -184,10 +194,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resolution", type=int, default=256, help="Pixel budget side: budget = resolution^2.")
     parser.add_argument("--frames", type=int, default=13,
                         help="Frames per window; 13/17 fit the Wan causal contract cleanly, 1 = image warmup.")
+    parser.add_argument("--frame-stride", type=int, default=1,
+                        help="Source-frame stride between sampled frames (e.g. 3 turns 24-30fps into ~8-10fps).")
     parser.add_argument("--windows-per-clip", type=int, default=2)
     parser.add_argument("--static-threshold", type=float, default=0.005, help="Motion cutoff (calibrate on ~50 windows).")
     parser.add_argument("--keep-static", action="store_true",
                         help="Keep ONLY quasi-static windows (static-video warmup).")
+    parser.add_argument("--max-cut-ratio", type=float, default=None,
+                        help="Drop windows with a frame-diff spike exceeding this multiple of median diff.")
+    parser.add_argument("--min-start-luma", type=float, default=0.0,
+                        help="Drop windows whose first frame brightness in [0, 1] is below this threshold.")
     parser.add_argument("--limit", type=int, default=0, help="Keep only the first N clips.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -208,9 +224,11 @@ def main(argv: list[str] | None = None) -> None:
     else:
         vae_path = ensure_wan_vae(args.vae_dir, args.models_dir)
     precache_videos(vae_path, args.out, read_manifest(args.manifest), args.resolution, device,
-                    vae_kind=args.vae, frames=args.frames, windows_per_clip=args.windows_per_clip,
+                    vae_kind=args.vae, frames=args.frames, frame_stride=args.frame_stride,
+                    windows_per_clip=args.windows_per_clip,
                     static_threshold=args.static_threshold, limit=args.limit, seed=args.seed,
-                    keep_static=args.keep_static)
+                    keep_static=args.keep_static, max_cut_ratio=args.max_cut_ratio,
+                    min_start_luma=args.min_start_luma)
     if args.text:
         add_text_contexts(args.out, args.bundle, device)
 
