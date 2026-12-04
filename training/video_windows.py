@@ -8,6 +8,7 @@ windows.
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,11 +77,48 @@ def start_luma(frames: torch.Tensor) -> float:
     return float((frames[0].mean().item() + 1.0) * 0.5)
 
 
+def parse_aspect_buckets(spec: str) -> list[tuple[int, int]]:
+    """Parse ``\"256x256,320x192\"`` into positive 16-aligned ``(width, height)`` buckets."""
+
+    buckets: list[tuple[int, int]] = []
+    for raw_part in spec.split(","):
+        part = raw_part.strip().lower()
+        if not part:
+            continue
+        pieces = part.split("x")
+        if len(pieces) != 2:
+            raise ValueError(f"Invalid aspect bucket {raw_part!r}; expected WIDTHxHEIGHT.")
+        try:
+            width, height = int(pieces[0]), int(pieces[1])
+        except ValueError as exc:
+            raise ValueError(f"Invalid aspect bucket {raw_part!r}; dimensions must be integers.") from exc
+        if width <= 0 or height <= 0 or width % 16 or height % 16:
+            raise ValueError(f"Aspect bucket dimensions must be positive multiples of 16, got {width}x{height}.")
+        buckets.append((width, height))
+    if not buckets:
+        raise ValueError("At least one aspect bucket is required.")
+    return buckets
+
+
+def select_aspect_bucket(src_width: int, src_height: int, buckets: list[tuple[int, int]]) -> tuple[int, int]:
+    """Choose the bucket whose aspect ratio is closest in log-ratio space."""
+
+    if src_width <= 0 or src_height <= 0:
+        raise ValueError(f"Source dimensions must be positive, got {src_width}x{src_height}.")
+    if not buckets:
+        raise ValueError("At least one aspect bucket is required.")
+    source_ratio = src_width / src_height
+    return min(buckets, key=lambda bucket: abs(math.log(source_ratio / (bucket[0] / bucket[1]))))
+
+
 def decode_window(
-    path: Path, start: int, frames: int, width: int, height: int, *, frame_stride: int = 1
+    path: Path, start: int, frames: int, width: int, height: int, *, frame_stride: int = 1,
+    crop_to_aspect: bool = False
 ) -> torch.Tensor:
     """Decode ``frames`` frames from ``start`` spaced by ``frame_stride`` and resize.
 
+    When ``crop_to_aspect`` is true, resize preserving aspect ratio to cover the
+    target rectangle and center-crop; otherwise resize directly to the target.
     Returns ``[T, 3, H, W]`` float in ``[-1, 1]``.
     """
 
@@ -96,7 +134,19 @@ def decode_window(
     indices = [start + i * frame_stride for i in range(frames)]
     batch = reader.get_batch(indices).asnumpy()  # [T, H, W, 3] uint8
     tensor = torch.from_numpy(batch).permute(0, 3, 1, 2).float() / 127.5 - 1.0
-    if tensor.shape[-2:] != (height, width):
+    if crop_to_aspect:
+        src_height, src_width = tensor.shape[-2:]
+        scale = max(height / src_height, width / src_width)
+        resized_height = max(height, int(math.ceil(src_height * scale)))
+        resized_width = max(width, int(math.ceil(src_width * scale)))
+        if tensor.shape[-2:] != (resized_height, resized_width):
+            tensor = torch.nn.functional.interpolate(
+                tensor, size=(resized_height, resized_width), mode="bilinear", align_corners=False
+            )
+        top = (resized_height - height) // 2
+        left = (resized_width - width) // 2
+        tensor = tensor[..., top:top + height, left:left + width]
+    elif tensor.shape[-2:] != (height, width):
         tensor = torch.nn.functional.interpolate(
             tensor, size=(height, width), mode="bilinear", align_corners=False
         )
@@ -107,7 +157,8 @@ def sample_windows(path: Path, *, frames: int = 13, max_pixels: int, windows_per
                    static_threshold: float = 0.005, rng: random.Random | None = None,
                    min_frames: int | None = None, keep_static: bool = False,
                    frame_stride: int = 1, max_cut_ratio: float | None = None,
-                   min_start_luma: float = 0.0) -> list[Window]:
+                   min_start_luma: float = 0.0,
+                   buckets: list[tuple[int, int]] | None = None) -> list[Window]:
     """Sample random windows from one clip, filtering by motion.
 
     Args:
@@ -125,6 +176,9 @@ def sample_windows(path: Path, *, frames: int = 13, max_pixels: int, windows_per
         min_frames: Clips shorter than this are skipped entirely.
         keep_static: Invert the filter — keep only quasi-static windows.
         frame_stride: Source-frame step between consecutive sampled frames (>= 1).
+        buckets: Optional fixed ``(width, height)`` aspect buckets. When present,
+            the nearest aspect bucket is cover-cropped instead of using the
+            aspect-preserving ``fit_dimensions`` rectangle.
 
     Returns:
         Selected windows (may be fewer than requested, possibly none).
@@ -138,12 +192,20 @@ def sample_windows(path: Path, *, frames: int = 13, max_pixels: int, windows_per
     needed = max(min_frames or 0, span)
     if total < needed:
         return []
-    width, height = fit_dimensions(src_width, src_height, max_pixels)
+    if buckets is None:
+        width, height = fit_dimensions(src_width, src_height, max_pixels)
+        crop_to_aspect = False
+    else:
+        width, height = select_aspect_bucket(src_width, src_height, buckets)
+        crop_to_aspect = True
     results: list[Window] = []
     last_start = total - span
     for _ in range(windows_per_clip):
         start = rng.randint(0, max(last_start, 0))
-        tensor = decode_window(path, start, frames, width, height, frame_stride=frame_stride)
+        tensor = decode_window(
+            path, start, frames, width, height, frame_stride=frame_stride,
+            crop_to_aspect=crop_to_aspect,
+        )
         score = motion_score(tensor)
         if frames >= 2 and (score < static_threshold) != keep_static:
             continue  # single-frame windows are the image-warmup corpus — no motion filter

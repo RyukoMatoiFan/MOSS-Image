@@ -81,6 +81,7 @@ def precache_videos(
     keep_static: bool = False,
     max_cut_ratio: float | None = None,
     min_start_luma: float = 0.0,
+    buckets: list[tuple[int, int]] | None = None,
 ) -> None:
     """Encode manifest clips into ``output`` (latents phase, no text yet)."""
 
@@ -117,6 +118,7 @@ def precache_videos(
                     windows_per_clip=windows_per_clip, static_threshold=static_threshold, rng=rng,
                     keep_static=keep_static, frame_stride=frame_stride,
                     max_cut_ratio=max_cut_ratio, min_start_luma=min_start_luma,
+                    buckets=buckets,
                 )
             except Exception as exc:
                 logger.warning("skipping unreadable clip %s: %s", video, exc)
@@ -192,6 +194,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--models-dir", type=Path, default=None,
                         help="Directory where the Wan VAE snapshot is stored/downloaded.")
     parser.add_argument("--resolution", type=int, default=256, help="Pixel budget side: budget = resolution^2.")
+    parser.add_argument("--buckets", type=str, default=None,
+                        help="Comma-separated WIDTHxHEIGHT aspect buckets (e.g. 256x256,320x192,192x320).")
     parser.add_argument("--frames", type=int, default=13,
                         help="Frames per window; 13/17 fit the Wan causal contract cleanly, 1 = image warmup.")
     parser.add_argument("--frame-stride", type=int, default=1,
@@ -223,12 +227,17 @@ def main(argv: list[str] | None = None) -> None:
         _, _, vae_path = bundle_paths(args.bundle)
     else:
         vae_path = ensure_wan_vae(args.vae_dir, args.models_dir)
+    buckets = None
+    if args.buckets:
+        from training.video_windows import parse_aspect_buckets
+
+        buckets = parse_aspect_buckets(args.buckets)
     precache_videos(vae_path, args.out, read_manifest(args.manifest), args.resolution, device,
                     vae_kind=args.vae, frames=args.frames, frame_stride=args.frame_stride,
                     windows_per_clip=args.windows_per_clip,
                     static_threshold=args.static_threshold, limit=args.limit, seed=args.seed,
                     keep_static=args.keep_static, max_cut_ratio=args.max_cut_ratio,
-                    min_start_luma=args.min_start_luma)
+                    min_start_luma=args.min_start_luma, buckets=buckets)
     if args.text:
         add_text_contexts(args.out, args.bundle, device)
 

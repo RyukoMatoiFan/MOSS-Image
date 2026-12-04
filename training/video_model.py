@@ -240,7 +240,9 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
         model: Transformer from :func:`load_video_transformer` (LoRA-wrapped ok).
         noisy: ``[T, C, h, w]`` noisy packed latents (C = model.latent_channels).
         context: Text states ``[seq, text_dim]`` for this clip.
-        timestep: Scalar or 1-element DiT timestep (``1000 * sigma``).
+        timestep: Scalar/1-element DiT timestep (``1000 * sigma``), or one
+            timestep per frame with shape/length ``[T]`` for independent
+            per-frame noise conditioning.
         ref: Optional clean (or lightly noise-augmented) first latent frame ``[C, h, w]``.
         skip_layers: Joint blocks to skip (SLG); empty during training.
         i2v_mode: ``"ref"`` appends ``ref`` as an ``r=1`` edit grid (legacy);
@@ -281,12 +283,36 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
     # with the text dtype so the joint sequence stays single-dtype.
     video = torch.cat(pieces, 1).to(context.dtype)
     rope = rope.to(video.dtype)
-    if use_inplace:
-        ts_main = timestep.reshape(1).to(device=noisy.device, dtype=torch.float32)
+    ts_tensor = torch.as_tensor(timestep, device=noisy.device, dtype=torch.float32)
+    ref_ts_tensor = (
+        None if ref_timestep is None else torch.as_tensor(ref_timestep, device=noisy.device, dtype=torch.float32)
+    )
+    timestep_count = ts_tensor.numel()
+    if timestep_count not in {1, frames}:
+        raise ValueError(
+            f"timestep must be scalar/1-element or contain one value per frame "
+            f"({frames}), got numel={timestep_count}."
+        )
+    per_frame_timesteps = timestep_count == frames and frames > 1
+    if per_frame_timesteps:
+        ts_frames = ts_tensor.reshape(frames).clone()
+        if use_inplace:
+            ts_frames[0] = 0.0 if ref_ts_tensor is None else ref_ts_tensor.reshape(())
+        ts_all = torch.cat((ts_frames, ts_frames.mean().reshape(1)), 0)
+        modulation, head = model._time_conditions(ts_all, frames + 1, noisy.device)
+        frame_tokens = height * width
+        token_indices = torch.full(
+            (video.shape[1] + text_length,), frames, device=noisy.device, dtype=torch.long
+        )
+        for frame_index in range(frames):
+            start = frame_index * frame_tokens
+            token_indices[start:start + frame_tokens] = frame_index
+    elif use_inplace:
+        ts_main = ts_tensor.reshape(1)
         ts_ref = (
             torch.zeros(1, device=noisy.device, dtype=torch.float32)
-            if ref_timestep is None
-            else ref_timestep.reshape(1).to(device=noisy.device, dtype=torch.float32)
+            if ref_ts_tensor is None
+            else ref_ts_tensor.reshape(1)
         )
         modulation, head = model._time_conditions(torch.cat((ts_ref, ts_main), 0), 2, noisy.device)
         frame_tokens = height * width
@@ -302,7 +328,7 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
     tokens = model._run_layers(tokens, rope, modulation, skipped, token_indices=token_indices)
     target_tokens = frames * height * width
     predicted = model.final_norm_video(tokens[:, :target_tokens].to(model.final_norm_video.weight.dtype))
-    if use_inplace:
+    if token_indices is not None:
         head_idx = token_indices[:target_tokens]
         h_shift = head[:, 0].index_select(0, head_idx).unsqueeze(0)
         h_scale = head[:, 1].index_select(0, head_idx).unsqueeze(0)

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
+import sys
+import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
@@ -12,7 +16,7 @@ from safetensors.torch import load_file, save_file
 from training.fused_adafactor import FusedAdafactor
 from training.model import MOSSImageTransformer
 from training.schedule import shifted_grid
-from training.sample_video import build_video_sigmas, sample_video
+from training.sample_video import build_df_sigma_schedule, build_video_sigmas, sample_video
 from training.train_video import sample_pyoco_noise, train
 from training.video_align_vae import alignment_diagnostics, build_aligned_io_weights, fit_ridge_alignment
 from training.video_merge_lora_full import merge_lora_into_checkpoint
@@ -515,3 +519,300 @@ def test_inplace_i2v_forward_sampling_and_train(tmp_path: Path) -> None:
         full_ft=True, blocks_to_swap=0, i2v_mode="inplace", ref_noise_max=0.05,
     )
     assert latest.is_file()
+
+
+def test_video_forward_per_frame_timesteps() -> None:
+    torch.manual_seed(12)
+    model = _tiny_video_dit(latent_channels=64, dtype=torch.float32).eval()
+    noisy_base = torch.randn(3, 64, 2, 2)
+    context = torch.randn(5, 16)
+
+    with torch.no_grad():
+        scalar_out = video_forward(model, noisy_base, context, torch.tensor([500.0]))
+        constant_vector_out = video_forward(model, noisy_base, context, torch.full((3,), 500.0))
+    torch.testing.assert_close(constant_vector_out, scalar_out, atol=1e-5, rtol=1e-5)
+
+    noisy = noisy_base.clone().requires_grad_(True)
+    vector_timestep = torch.tensor([100.0, 500.0, 900.0])
+    vector_out = video_forward(model, noisy, context, vector_timestep)
+    assert not torch.allclose(vector_out, scalar_out, atol=1e-5)
+    vector_out.square().mean().backward()
+    assert noisy.grad is not None
+    for frame_index in range(3):
+        assert noisy.grad[frame_index].abs().sum() > 0
+
+    ref = torch.randn(64, 2, 2)
+    with torch.no_grad():
+        inplace_a = video_forward(
+            model, noisy_base, context, torch.tensor([100.0, 500.0, 900.0]),
+            ref=ref, i2v_mode="inplace",
+        )
+        inplace_b = video_forward(
+            model, noisy_base, context, torch.tensor([900.0, 500.0, 900.0]),
+            ref=ref, i2v_mode="inplace",
+        )
+    torch.testing.assert_close(inplace_a, inplace_b, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="one value per frame"):
+        video_forward(model, noisy_base, context, torch.tensor([100.0, 500.0]))
+
+
+def test_train_attention_scope_freezes_ffn_and_text(tmp_path: Path) -> None:
+    torch.manual_seed(21)
+    base = _tiny_video_dit(latent_channels=128, dtype=torch.bfloat16)
+    dit_path = tmp_path / "base_128.safetensors"
+    save_transformer(base, dit_path)
+    cache_dir = tmp_path / "cache"
+    _write_synthetic_cache(cache_dir, latent_channels=128, frames=3, num_clips=2)
+    out_dir = tmp_path / "out_attn"
+
+    latest = train(
+        cache_dir,
+        dit_path,
+        out_dir,
+        steps=2,
+        lr=1e-3,
+        rank=4,
+        alpha=4.0,
+        accum=1,
+        ref_dropout=0.0,
+        cfg_dropout=0.0,
+        device=torch.device("cpu"),
+        save_every=2,
+        log_every=1,
+        seed=0,
+        resume=None,
+        head_init="default",
+        gradient_checkpointing=False,
+        warmup_updates=1,
+        val_every=0,
+        val_count=1,
+        full_ft=True,
+        blocks_to_swap=0,
+        train_scope="attn",
+    )
+    assert latest.is_file()
+    initial = load_file(str(dit_path))
+    final = load_file(str(latest))
+
+    assert not torch.equal(initial["layers.0.proj.q.weight"], final["layers.0.proj.q.weight"])
+    assert not torch.equal(initial["layers.0.proj.k.weight"], final["layers.0.proj.k.weight"])
+    assert not torch.equal(initial["layers.0.norm1.weight"], final["layers.0.norm1.weight"])
+    assert not torch.equal(initial["video_embedder.weight"], final["video_embedder.weight"])
+    assert not torch.equal(initial["final_linear_video.weight"], final["final_linear_video.weight"])
+
+    assert torch.equal(initial["layers.0.proj.ffn_up_gate.weight"], final["layers.0.proj.ffn_up_gate.weight"])
+    assert torch.equal(initial["layers.0.proj.ffn_down.weight"], final["layers.0.proj.ffn_down.weight"])
+    assert torch.equal(initial["layers.0.norm2.weight"], final["layers.0.norm2.weight"])
+    assert torch.equal(initial["text_embedder.proj.weight"], final["text_embedder.proj.weight"])
+
+
+def test_train_combined_diffusion_schedule_and_ema(tmp_path: Path) -> None:
+    torch.manual_seed(22)
+    base = _tiny_video_dit(latent_channels=128, dtype=torch.bfloat16)
+    dit_path = tmp_path / "base_128.safetensors"
+    save_transformer(base, dit_path)
+    cache_dir = tmp_path / "cache"
+    _write_synthetic_cache(cache_dir, latent_channels=128, frames=3, num_clips=2)
+    out_dir = tmp_path / "out_combined"
+
+    latest = train(
+        cache_dir,
+        dit_path,
+        out_dir,
+        steps=3,
+        lr=1e-3,
+        rank=4,
+        alpha=4.0,
+        accum=1,
+        ref_dropout=0.0,
+        cfg_dropout=0.0,
+        device=torch.device("cpu"),
+        save_every=3,
+        log_every=1,
+        seed=0,
+        resume=None,
+        head_init="default",
+        gradient_checkpointing=False,
+        warmup_updates=1,
+        val_every=0,
+        val_count=1,
+        full_ft=True,
+        blocks_to_swap=0,
+        diff_loss_weight=0.5,
+        diffusion_forcing_prob=1.0,
+        lr_schedule="cosine",
+        min_lr_ratio=0.1,
+        ema_decay=0.9,
+    )
+    logs = [json.loads(line) for line in (out_dir / "train_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(logs) == 3
+    assert all(math.isfinite(float(entry["loss"])) for entry in logs)
+    assert float(logs[0]["lr"]) > float(logs[1]["lr"]) > float(logs[2]["lr"])
+
+    ema_path = out_dir / "latest_ema.safetensors"
+    assert ema_path.is_file()
+    key = "video_embedder.weight"
+    initial_weight = load_file(str(dit_path))[key]
+    live_weight = load_file(str(latest))[key]
+    ema_weight = load_file(str(ema_path))[key]
+    assert not torch.equal(ema_weight, initial_weight)
+    assert not torch.equal(ema_weight, live_weight)
+
+
+def test_sample_video_rectangular_lagged_freeinit_inplace() -> None:
+    torch.manual_seed(23)
+    model = _tiny_video_dit(latent_channels=128, dtype=torch.bfloat16).eval()
+    prompt_ctx = torch.randn(4, 16, dtype=torch.bfloat16)
+    empty_ctx = torch.randn(4, 16, dtype=torch.bfloat16)
+    ref = torch.randn(128, 3, 2, dtype=torch.bfloat16)
+
+    out = sample_video(
+        model,
+        prompt_ctx,
+        empty_ctx,
+        frames=3,
+        grid=2,
+        grid_h=3,
+        grid_w=2,
+        steps=2,
+        cfg=1.0,
+        ref=ref,
+        seed=5,
+        i2v_mode="inplace",
+        df_lag=0.3,
+        freeinit_iters=2,
+        device=torch.device("cpu"),
+    )
+    assert out.shape == (3, 128, 3, 2)
+    assert torch.isfinite(out.float()).all()
+    assert torch.equal(out[0], ref)
+
+
+def test_df_sigma_schedule_lag_geometry() -> None:
+    schedule = build_df_sigma_schedule(6, 4, shift=5.0, df_lag=0.3)
+    assert schedule.shape == (7, 4)
+    torch.testing.assert_close(schedule[0], torch.ones(4))
+    torch.testing.assert_close(schedule[-1], torch.zeros(4))
+    assert torch.all(schedule[:-1] >= schedule[1:])
+    middle = schedule[2]
+    assert middle[0] < middle[-1]
+
+    broadcast = build_df_sigma_schedule(6, 4, shift=5.0, df_lag=0.0)
+    base = build_video_sigmas(6, 5.0)
+    assert broadcast.shape == (7, 4)
+    torch.testing.assert_close(broadcast[:, 0], base)
+    torch.testing.assert_close(broadcast[:, 0], broadcast[:, -1])
+
+
+def test_aspect_bucket_parsing_selection_and_cover_crop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from training.video_windows import decode_window, parse_aspect_buckets, select_aspect_bucket
+
+    buckets = parse_aspect_buckets("256x256,320x192,192x320")
+    assert buckets == [(256, 256), (320, 192), (192, 320)]
+    with pytest.raises(ValueError):
+        parse_aspect_buckets("250x256")
+    assert select_aspect_bucket(640, 360, buckets) == (320, 192)
+    assert select_aspect_bucket(360, 640, buckets) == (192, 320)
+    assert select_aspect_bucket(500, 500, buckets) == (256, 256)
+
+    source = np.zeros((2, 32, 64, 3), dtype=np.uint8)
+    for x in range(64):
+        source[:, :, x, :] = x
+
+    class _Batch:
+        def __init__(self, array: np.ndarray) -> None:
+            self.array = array
+
+        def asnumpy(self) -> np.ndarray:
+            return self.array
+
+    class _Reader:
+        def __init__(self, path: str, num_threads: int = 2) -> None:
+            self.array = source
+
+        def __len__(self) -> int:
+            return int(source.shape[0])
+
+        def get_batch(self, indices: list[int]) -> _Batch:
+            return _Batch(self.array[indices].copy())
+
+    monkeypatch.setitem(sys.modules, "decord", types.SimpleNamespace(VideoReader=_Reader))
+    cropped = decode_window(Path("synthetic.mp4"), 0, 2, 32, 32, crop_to_aspect=True)
+    expected = torch.from_numpy(source[:, :, 16:48, :].copy()).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+    assert cropped.shape == (2, 3, 32, 32)
+    torch.testing.assert_close(cropped, expected)
+
+
+def test_manifest_filter_balance_and_disjoint_validation(tmp_path: Path) -> None:
+    from training.prepare_video_manifest import filter_and_select_records, write_manifest
+
+    dimensions = {
+        "portrait": (480, 640),
+        "square": (640, 640),
+        "landscape": (640, 360),
+    }
+    records = []
+    for aspect, (width, height) in dimensions.items():
+        for index in range(3):
+            name = f"{aspect}_{index}.mp4"
+            records.append({
+                "local_file": name,
+                "prompt": "" if index == 0 else f"{aspect} motion {index}",
+                "rich_prompt": f"{aspect} fallback caption" if index == 0 else "",
+                "width": width,
+                "height": height,
+                "duration_ms": 5000,
+                "star_num": 5,
+                "work_id": index,
+            })
+    records.append({
+        "local_file": "multishot.mp4",
+        "prompt": "shot 1 wide, then shot 2 close",
+        "width": 640,
+        "height": 360,
+        "duration_ms": 5000,
+        "star_num": 5,
+        "work_id": 99,
+    })
+    records.append({
+        "local_file": "low_star.mp4",
+        "prompt": "valid caption",
+        "width": 640,
+        "height": 360,
+        "duration_ms": 5000,
+        "star_num": 1,
+        "work_id": 100,
+    })
+    existing = {str(record["local_file"]) for record in records}
+
+    train_rows, val_rows = filter_and_select_records(
+        records,
+        existing,
+        exclude_multishot=True,
+        min_stars=4,
+        max_clips=6,
+        balance_aspects=True,
+        val_count=2,
+    )
+    train_names = {row["local_file"] for row in train_rows}
+    val_names = {row["local_file"] for row in val_rows}
+    assert len(train_rows) == 4
+    assert len(val_rows) == 2
+    assert train_names.isdisjoint(val_names)
+    assert "multishot.mp4" not in train_names | val_names
+    assert "low_star.mp4" not in train_names | val_names
+
+    selected_aspects = [row["aspect"] for row in [*train_rows, *val_rows]]
+    assert selected_aspects.count("portrait") == 2
+    assert selected_aspects.count("square") == 2
+    assert selected_aspects.count("landscape") == 2
+    assert all(row["caption"] for row in [*train_rows, *val_rows])
+
+    manifest_path = tmp_path / "train.jsonl"
+    write_manifest(
+        [{"video": "/videos/example.mp4", "caption": train_rows[0]["caption"]}],
+        manifest_path,
+    )
+    rows = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [{"video": "/videos/example.mp4", "caption": train_rows[0]["caption"]}]

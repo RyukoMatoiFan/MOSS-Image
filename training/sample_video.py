@@ -88,21 +88,90 @@ def build_video_sigmas(
     return torch.cat((snapped, torch.zeros(1, dtype=snapped.dtype)))
 
 
+def build_df_sigma_schedule(
+    steps: int,
+    frames: int,
+    shift: float = 5.0,
+    df_lag: float = 0.0,
+) -> torch.Tensor:
+    """Build ``[steps + 1, frames]`` sigmas with an optional causal lag.
+
+    With ``df_lag == 0`` every frame follows the snapped video schedule. With a
+    positive lag, frame ``k`` starts its continuous denoising curve later in
+    the trajectory while all frames reach sigma zero at the final row.
+    """
+
+    if steps < 1 or frames < 1 or shift <= 0:
+        raise ValueError("steps, frames, and shift must be positive.")
+    if not 0.0 <= df_lag < 1.0:
+        raise ValueError(f"df_lag must be in [0, 1), got {df_lag}.")
+    if df_lag == 0.0 or frames == 1:
+        base = build_video_sigmas(steps, shift)
+        return base.view(-1, 1).expand(base.shape[0], frames).clone()
+    times = torch.linspace(0.0, 1.0, steps + 1, dtype=torch.float32).view(-1, 1)
+    frame_index = torch.arange(frames, dtype=torch.float32).view(1, -1)
+    lag = df_lag * frame_index / (frames - 1)
+    progress = ((times - lag) / (1.0 - lag)).clamp(0.0, 1.0)
+    remaining = 1.0 - progress
+    sigmas = shift * remaining / (1.0 + (shift - 1.0) * remaining)
+    sigmas = torch.where(progress <= 0.0, torch.ones_like(sigmas), sigmas)
+    sigmas = torch.where(progress >= 1.0, torch.zeros_like(sigmas), sigmas)
+    return sigmas
+
+
+def _low_pass_fft3d(values: torch.Tensor, freq_ratio: float) -> torch.Tensor:
+    """Gaussian low-pass filter over time and spatial dimensions of ``[F, C, H, W]``."""
+
+    if not 0.0 < freq_ratio <= 1.0:
+        raise ValueError(f"freeinit_freq_ratio must be in (0, 1], got {freq_ratio}.")
+    frames, _, height, width = values.shape
+    radius = freq_ratio * 0.5
+    ft = torch.fft.fftfreq(frames, dtype=torch.float32).to(values.device).view(-1, 1, 1, 1)
+    fh = torch.fft.fftfreq(height, dtype=torch.float32).to(values.device).view(1, 1, -1, 1)
+    fw = torch.fft.fftfreq(width, dtype=torch.float32).to(values.device).view(1, 1, 1, -1)
+    transfer = torch.exp(-0.5 * ((ft / radius) ** 2 + (fh / radius) ** 2 + (fw / radius) ** 2))
+    spectrum = torch.fft.fftn(values.float(), dim=(0, 2, 3))
+    return torch.fft.ifftn(spectrum * transfer, dim=(0, 2, 3)).real
+
+
+def _freeinit_resample(clean_estimate: torch.Tensor, fresh_noise: torch.Tensor, freq_ratio: float) -> torch.Tensor:
+    """Mix the low-pass clean estimate with the high-pass part of fresh noise."""
+
+    low = _low_pass_fft3d(clean_estimate, freq_ratio)
+    noise_low = _low_pass_fft3d(fresh_noise, freq_ratio)
+    return low + (fresh_noise.float() - noise_low)
+
+
 @torch.no_grad()
 def sample_video(model, prompt_context: torch.Tensor, empty_context: torch.Tensor,
                  *, frames: int, grid: int, steps: int = 50, cfg: float = 3.0,
                  shift: float = 5.0, skip_layers: tuple[int, ...] = (),
                  ref: torch.Tensor | None = None, seed: int = 0,
                  pyoco_alpha: float = 0.0, i2v_mode: str = "ref",
+                 grid_h: int | None = None, grid_w: int | None = None,
+                 df_lag: float = 0.0, freeinit_iters: int = 1,
+                 freeinit_freq_ratio: float = 0.25,
                  device: torch.device) -> torch.Tensor:
-    """Euler-sample packed video latents ``[Lt, C, grid, grid]``."""
+    """Euler-sample packed video latents ``[Lt, C, grid_h, grid_w]``."""
 
     from training.train_video import sample_pyoco_noise
 
+    grid_h = grid if grid_h is None else grid_h
+    grid_w = grid if grid_w is None else grid_w
+    if grid_h < 1 or grid_w < 1:
+        raise ValueError(f"grid dimensions must be positive, got {grid_h}x{grid_w}.")
+    if not 0.0 <= df_lag < 1.0:
+        raise ValueError(f"df_lag must be in [0, 1), got {df_lag}.")
+    if freeinit_iters < 1:
+        raise ValueError(f"freeinit_iters must be >= 1, got {freeinit_iters}.")
+    if not 0.0 < freeinit_freq_ratio <= 1.0:
+        raise ValueError(f"freeinit_freq_ratio must be in (0, 1], got {freeinit_freq_ratio}.")
+
     latent_frames = frames if model.latent_channels == 128 else 1 + (frames - 1) // 4
     generator = torch.Generator(device="cpu").manual_seed(seed)
+    noise_shape = (latent_frames, model.latent_channels, grid_h, grid_w)
     x = sample_pyoco_noise(
-        (latent_frames, model.latent_channels, grid, grid),
+        noise_shape,
         pyoco_alpha,
         device=torch.device("cpu"),
         dtype=torch.float32,
@@ -111,21 +180,53 @@ def sample_video(model, prompt_context: torch.Tensor, empty_context: torch.Tenso
     use_inplace = ref is not None and i2v_mode == "inplace"
     if use_inplace:
         x[0] = ref.to(device=device, dtype=x.dtype)
-    sigmas = build_video_sigmas(steps, shift).to(device)
-    for index in range(len(sigmas) - 1):
-        sigma, nxt = float(sigmas[index]), float(sigmas[index + 1])
-        timestep = torch.tensor([1000.0 * sigma], device=device)
-        positive = video_forward(model, x, prompt_context, timestep, ref=ref, i2v_mode=i2v_mode)
-        if cfg == 1.0 and not skip_layers:
-            velocity = positive
-        else:
-            negative = video_forward(model, x, empty_context, timestep, ref=ref,
-                                     skip_layers=list(skip_layers), i2v_mode=i2v_mode)
-            velocity = negative + cfg * (positive - negative)
-        if use_inplace:
-            x[1:] = x[1:] + (nxt - sigma) * velocity[1:].to(x.dtype)
-        else:
-            x = x + (nxt - sigma) * velocity.to(x.dtype)
+    sigmas = build_df_sigma_schedule(steps, latent_frames, shift, df_lag).to(device)
+    use_df_schedule = df_lag > 0.0 and latent_frames > 1
+    if use_df_schedule and use_inplace:
+        sigmas[:, 0] = 0.0
+
+    def euler_pass(initial: torch.Tensor) -> torch.Tensor:
+        current = initial
+        for index in range(sigmas.shape[0] - 1):
+            if use_df_schedule:
+                sigma_vec = sigmas[index]
+                nxt_vec = sigmas[index + 1]
+                timestep = 1000.0 * sigma_vec
+            else:
+                sigma = float(sigmas[index, 0])
+                nxt = float(sigmas[index + 1, 0])
+                timestep = torch.tensor([1000.0 * sigma], device=device)
+            positive = video_forward(model, current, prompt_context, timestep, ref=ref, i2v_mode=i2v_mode)
+            if cfg == 1.0 and not skip_layers:
+                velocity = positive
+            else:
+                negative = video_forward(model, current, empty_context, timestep, ref=ref,
+                                         skip_layers=list(skip_layers), i2v_mode=i2v_mode)
+                velocity = negative + cfg * (positive - negative)
+            if use_df_schedule:
+                delta = (nxt_vec - sigma_vec).view(-1, 1, 1, 1).to(current.dtype)
+                current = current + delta * velocity.to(current.dtype)
+                if use_inplace:
+                    current[0] = ref.to(device=device, dtype=current.dtype)
+            elif use_inplace:
+                current[1:] = current[1:] + (nxt - sigma) * velocity[1:].to(current.dtype)
+            else:
+                current = current + (nxt - sigma) * velocity.to(current.dtype)
+        return current
+
+    for iteration in range(freeinit_iters):
+        x = euler_pass(x)
+        if iteration + 1 < freeinit_iters:
+            fresh_noise = sample_pyoco_noise(
+                noise_shape,
+                pyoco_alpha,
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                generator=generator,
+            ).to(device, x.dtype)
+            x = _freeinit_resample(x, fresh_noise, freeinit_freq_ratio).to(x.dtype)
+            if use_inplace:
+                x[0] = ref.to(device=device, dtype=x.dtype)
     return x
 
 
@@ -181,10 +282,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--vae-dir", type=Path, default=None, help="Wan VAE directory.")
     parser.add_argument("--models-dir", type=Path, default=None, help="Directory holding the Wan VAE snapshot.")
     parser.add_argument("--resolution", type=int, default=256)
+    parser.add_argument("--width", type=int, default=None,
+                        help="Output width in pixels (multiple of 16; defaults to --resolution).")
+    parser.add_argument("--height", type=int, default=None,
+                        help="Output height in pixels (multiple of 16; defaults to --resolution).")
     parser.add_argument("--frames", type=int, default=13)
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, default=3.0)
     parser.add_argument("--shift", type=float, default=5.0, help="Inference sigma schedule shift.")
+    parser.add_argument("--df-lag", type=float, default=0.0,
+                        help="Causal per-frame denoising lag fraction in [0, 1).")
+    parser.add_argument("--freeinit-iters", type=int, default=1,
+                        help="Number of denoising passes with frequency-domain noise reinitialization.")
+    parser.add_argument("--freeinit-freq-ratio", type=float, default=0.25,
+                        help="Gaussian low-pass cutoff ratio in (0, 1] for frequency-domain reinitialization.")
     parser.add_argument("--pyoco-alpha", type=float, default=0.0,
                         help="Correlated initial noise alpha matching training --pyoco-alpha.")
     parser.add_argument("--skip", type=int, nargs="*", default=[],
@@ -196,6 +307,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    width = args.resolution if args.width is None else args.width
+    height = args.resolution if args.height is None else args.height
+    if width <= 0 or width % 16 or height <= 0 or height % 16:
+        parser.error("--width/--height (or --resolution fallback) must be positive multiples of 16.")
+    if not 0.0 <= args.df_lag < 1.0:
+        parser.error("--df-lag must be in [0, 1).")
+    if args.freeinit_iters < 1:
+        parser.error("--freeinit-iters must be >= 1.")
+    if not 0.0 < args.freeinit_freq_ratio <= 1.0:
+        parser.error("--freeinit-freq-ratio must be in (0, 1].")
     device = torch.device(args.device)
 
     from training.lora import inject_lora, load_lora, lora_spec
@@ -238,15 +359,20 @@ def main(argv: list[str] | None = None) -> None:
     else:
         vae = load_wan_vae(ensure_wan_vae(args.vae_dir, args.models_dir), device)
         mean, std = latent_statistics(vae, device)
-    grid = args.resolution // 16
+    grid_h = height // 16
+    grid_w = width // 16
     ref = None
     if args.init_image is not None:
-        ref = first_frame_ref(args.init_image, vae, args.resolution, args.resolution,
+        ref = first_frame_ref(args.init_image, vae, width, height,
                               vae_kind=vae_kind, mean=mean, std=std)
-    latents = sample_video(model, prompt_context, empty_context, frames=args.frames, grid=grid,
+    latents = sample_video(model, prompt_context, empty_context, frames=args.frames, grid=grid_h,
                            steps=args.steps, cfg=args.cfg, shift=args.shift,
                            skip_layers=tuple(args.skip), ref=ref, seed=args.seed,
-                           pyoco_alpha=args.pyoco_alpha, i2v_mode=args.i2v_mode, device=device)
+                           pyoco_alpha=args.pyoco_alpha, i2v_mode=args.i2v_mode,
+                           grid_h=grid_h, grid_w=grid_w, df_lag=args.df_lag,
+                           freeinit_iters=args.freeinit_iters,
+                           freeinit_freq_ratio=args.freeinit_freq_ratio,
+                           device=device)
     frames = decode_to_frames(latents, vae, mean, std, vae_kind=vae_kind)
     save_video(frames, args.out)
     logger.info("saved %s (%d frames, %dx%d)", args.out, frames.shape[0], frames.shape[-1], frames.shape[-2])

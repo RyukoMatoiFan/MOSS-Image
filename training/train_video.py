@@ -38,6 +38,34 @@ logger = logging.getLogger(__name__)
 VAL_SIGMAS = (0.2, 0.5, 0.8)
 
 
+def _lr_scale(
+    update: int,
+    total_updates: int,
+    warmup_updates: int,
+    schedule: str,
+    min_lr_ratio: float,
+) -> float:
+    """Learning-rate multiplier for one optimizer update."""
+
+    if schedule not in {"constant", "cosine"}:
+        raise ValueError(f"lr_schedule must be 'constant' or 'cosine', got {schedule!r}.")
+    if not 0.0 <= min_lr_ratio <= 1.0:
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio}.")
+    if update < 1 or total_updates < 1 or warmup_updates < 0:
+        raise ValueError("update/total_updates must be positive and warmup_updates nonnegative.")
+    if warmup_updates > 0 and update <= warmup_updates:
+        return min(1.0, update / warmup_updates)
+    if schedule == "constant":
+        return 1.0
+    if warmup_updates > 0:
+        progress = (update - warmup_updates) / max(1, total_updates - warmup_updates)
+    else:
+        progress = (update - 1) / max(1, total_updates - 1)
+    progress = min(1.0, max(0.0, progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
 def sample_pyoco_noise(
     shape: tuple[int, ...] | torch.Size,
     alpha: float,
@@ -145,7 +173,10 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
           ref_noise_max: float = 0.0, io_init: Path | None = None,
           image_cache: Path | None = None, image_prob: float = 0.0,
           flow_mu: float = -1.09, flow_cutoff: float = 0.95,
-          i2v_mode: str = "ref") -> Path:
+          i2v_mode: str = "ref", train_scope: str = "all",
+          diff_loss_weight: float = 0.0, diffusion_forcing_prob: float = 0.0,
+          lr_schedule: str = "constant", min_lr_ratio: float = 0.1,
+          ema_decay: float = 0.0) -> Path:
     """Run LoRA or full fine-tuning (FFT); returns the final checkpoint path.
 
     ``full_ft`` trains all bf16 parameters with :class:`FusedAdafactor`
@@ -163,6 +194,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         raise ValueError(f"ref_noise_max must be in [0, 1], got {ref_noise_max}.")
     if not 0.0 <= image_prob <= 1.0:
         raise ValueError(f"image_prob must be in [0, 1], got {image_prob}.")
+    if train_scope not in {"all", "attn"}:
+        raise ValueError(f"train_scope must be 'all' or 'attn', got {train_scope!r}.")
+    if not math.isfinite(diff_loss_weight) or diff_loss_weight < 0.0:
+        raise ValueError(f"diff_loss_weight must be finite and >= 0, got {diff_loss_weight}.")
+    if not 0.0 <= diffusion_forcing_prob <= 1.0:
+        raise ValueError(f"diffusion_forcing_prob must be in [0, 1], got {diffusion_forcing_prob}.")
+    if lr_schedule not in {"constant", "cosine"}:
+        raise ValueError(f"lr_schedule must be 'constant' or 'cosine', got {lr_schedule!r}.")
+    if not 0.0 <= min_lr_ratio <= 1.0:
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio}.")
+    if not 0.0 <= ema_decay < 1.0:
+        raise ValueError(f"ema_decay must be in [0, 1), got {ema_decay}.")
 
     io_lr = lr if io_lr is None else io_lr
 
@@ -201,8 +244,29 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         from training.fused_adafactor import FusedAdafactor
         from training.video_block_swap import VideoBlockRingOffloader
 
-        for parameter in model.parameters():
-            parameter.requires_grad_(True)
+        if train_scope == "all":
+            for parameter in model.parameters():
+                parameter.requires_grad_(True)
+        else:
+            for parameter in model.parameters():
+                parameter.requires_grad_(False)
+            for layer in model.layers:
+                for projection in ("q", "k", "v", "o"):
+                    for parameter in layer.proj[projection].parameters():
+                        parameter.requires_grad_(True)
+                for module in (layer.q_norm, layer.k_norm, layer.norm1):
+                    for parameter in module.parameters():
+                        parameter.requires_grad_(True)
+            for module in (
+                model.video_embedder,
+                model.final_linear_video,
+                model.final_norm_video,
+                model.time_embedding,
+                model.shared_block_modulation,
+                model.video_head_modulation,
+            ):
+                for parameter in module.parameters():
+                    parameter.requires_grad_(True)
         use_ring_offload = blocks_to_swap > 0 and device.type == "cuda" and len(model.layers) > 2
         if use_ring_offload:
             if not gradient_checkpointing:
@@ -220,8 +284,12 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             model.to(device)
         model.train()
         accum_device = "cpu" if (accum > 1 and device.type == "cuda" and use_ring_offload) else "device"
+        trainable_parameters = [(name, parameter) for name, parameter in model.named_parameters()
+                                if parameter.requires_grad]
+        if not trainable_parameters:
+            raise ValueError(f"train_scope={train_scope!r} selected no trainable parameters.")
         optimizer = FusedAdafactor(
-            model.named_parameters(),
+            trainable_parameters,
             lr=lr,
             weight_decay=wd,
             state_device=device,
@@ -254,6 +322,8 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             {"params": io_parameters, "lr": io_lr},
         ], lr=lr, weight_decay=wd)
         base_lrs = [group["lr"] for group in optimizer.param_groups]
+        trainable_parameters = [(name, parameter) for name, parameter in model.named_parameters()
+                                if parameter.requires_grad]
 
     flow = FlowMatcher(mu=flow_mu, cutoff=flow_cutoff)
     out.mkdir(parents=True, exist_ok=True)
@@ -295,6 +365,11 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
     started = time.perf_counter()
     optimizer.zero_grad(set_to_none=True)
     loss_sum = 0.0
+    total_updates = start_update - 1 + steps
+    ema_shadow = {
+        name: parameter.detach().float().cpu().clone()
+        for name, parameter in trainable_parameters
+    } if ema_decay > 0.0 else {}
 
     # Fixed-noise validation probes evaluated over stratified sigmas (0.2, 0.5, 0.8)
     # matching the active conditioning mode (reference-free when ref_dropout >= 1.0).
@@ -343,15 +418,64 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             offloader.begin_forward()
         return sum(losses) / len(losses)
 
+    def update_ema_shadow(update_index: int) -> None:
+        if not ema_shadow:
+            return
+        effective_decay = min(ema_decay, (1.0 + update_index) / (10.0 + update_index))
+        for name, parameter in trainable_parameters:
+            shadow = ema_shadow.get(name)
+            if shadow is None:
+                continue
+            shadow.mul_(effective_decay).add_(
+                parameter.detach().float().cpu(), alpha=1.0 - effective_decay
+            )
+
+    def save_weight_checkpoints(update_index: int) -> None:
+        if full_ft:
+            from training.weights import save_transformer
+
+            if getattr(model, "offloader", None) is not None:
+                model.offloader.offload_all()
+            save_transformer(model, out / f"full_step{update_index:06d}.safetensors")
+            save_transformer(model, latest)
+        else:
+            save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}.safetensors")
+            save_video_checkpoint(model, latest)
+        if not ema_shadow:
+            return
+        live_weights: dict[str, torch.Tensor] = {}
+        try:
+            with torch.no_grad():
+                for name, parameter in trainable_parameters:
+                    shadow = ema_shadow.get(name)
+                    if shadow is None:
+                        continue
+                    live_weights[name] = parameter.detach().clone()
+                    parameter.copy_(shadow.to(device=parameter.device, dtype=parameter.dtype))
+            if full_ft:
+                from training.weights import save_transformer
+
+                save_transformer(model, out / f"full_step{update_index:06d}_ema.safetensors")
+                save_transformer(model, out / "latest_ema.safetensors")
+            else:
+                save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}_ema.safetensors")
+                save_video_checkpoint(model, out / "latest_ema.safetensors")
+        finally:
+            with torch.no_grad():
+                for name, parameter in trainable_parameters:
+                    live = live_weights.get(name)
+                    if live is not None:
+                        parameter.copy_(live.to(device=parameter.device, dtype=parameter.dtype))
+
     # ``steps`` counts optimizer updates; each update consumes ``accum`` clips.
     presentations = steps * accum
     for step in range(1, presentations + 1):
         micro_idx = (step - 1) % accum
         update = start_update + (step - 1) // accum
         if full_ft and micro_idx == 0:
-            warmup_scale = min(1.0, update / warmup_updates) if warmup_updates > 0 else 1.0
+            lr_scale = _lr_scale(update, total_updates, warmup_updates, lr_schedule, min_lr_ratio)
             for group, base in zip(optimizer.param_groups, base_lrs):
-                group["lr"] = base * warmup_scale
+                group["lr"] = base * lr_scale
             optimizer.begin_step()
         if full_ft:
             optimizer.set_step_enabled(micro_idx == accum - 1)
@@ -378,9 +502,21 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             ref_timestep = flow.timestep(sigma_ref)
         context = empty_context.to(device) if rng.random() < cfg_dropout else clip["context"].to(device)
         clean = clip["latents"].unsqueeze(0).to(device)
-        sigma = flow.sample_sigma(1, device)
-        noise = sample_pyoco_noise(clean.shape, pyoco_alpha, device=device, dtype=clean.dtype)
-        noisy, velocity_target = flow.noisy_latent(clean, sigma, noise)
+        use_per_frame_sigma = (
+            diffusion_forcing_prob > 0.0
+            and clean.shape[1] > 1
+            and rng.random() < diffusion_forcing_prob
+        )
+        if use_per_frame_sigma:
+            sigma = flow.sample_sigma(clean.shape[1], device)
+            noise = sample_pyoco_noise(clean.shape, pyoco_alpha, device=device, dtype=clean.dtype)
+            s = sigma.view(1, -1, 1, 1, 1).to(clean.dtype)
+            noisy = (1.0 - s) * clean + s * noise
+            velocity_target = noise - clean
+        else:
+            sigma = flow.sample_sigma(1, device)
+            noise = sample_pyoco_noise(clean.shape, pyoco_alpha, device=device, dtype=clean.dtype)
+            noisy, velocity_target = flow.noisy_latent(clean, sigma, noise)
         if full_ft and getattr(model, "offloader", None) is not None:
             model.offloader.begin_forward()
         predicted = video_forward(
@@ -388,9 +524,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             i2v_mode=i2v_mode, ref_timestep=ref_timestep,
         )
         if i2v_mode == "inplace" and ref is not None and predicted.shape[0] > 1:
-            loss = torch.nn.functional.mse_loss(predicted[1:].float(), velocity_target[0, 1:].float())
+            pred_loss = predicted[1:]
+            targ_loss = velocity_target[0, 1:]
         else:
-            loss = torch.nn.functional.mse_loss(predicted.float(), velocity_target[0].float())
+            pred_loss = predicted
+            targ_loss = velocity_target[0]
+        loss = torch.nn.functional.mse_loss(pred_loss.float(), targ_loss.float())
+        if diff_loss_weight > 0.0 and pred_loss.shape[0] >= 2:
+            diff_loss = torch.nn.functional.mse_loss(
+                (pred_loss[1:] - pred_loss[:-1]).float(),
+                (targ_loss[1:] - targ_loss[:-1]).float(),
+            )
+            loss = loss + diff_loss_weight * diff_loss
         (loss / accum).backward()
         loss_sum += loss.item()
         if step % accum == 0:
@@ -400,15 +545,16 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                     model.offloader.offload_all()
                 optimizer.zero_grad(set_to_none=True)
             else:
-                warmup_scale = min(1.0, update / warmup_updates) if warmup_updates > 0 else 1.0
+                lr_scale = _lr_scale(update, total_updates, warmup_updates, lr_schedule, min_lr_ratio)
                 for group, base in zip(optimizer.param_groups, base_lrs):
-                    group["lr"] = base * warmup_scale
+                    group["lr"] = base * lr_scale
                 torch.nn.utils.clip_grad_norm_(
                     [parameter for group in optimizer.param_groups for parameter in group["params"]],
                     grad_clip,
                 )
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+            update_ema_shadow(update)
             if device.type == "cuda" and (
                 torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) > 2 * 2**30
             ):
@@ -420,7 +566,7 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                          "lr": optimizer.param_groups[0]["lr"],
                          "io_lr": (optimizer.param_groups[1]["lr"] if len(optimizer.param_groups) > 1
                                    else optimizer.param_groups[0]["lr"]),
-                         "sigma": round(sigma.item(), 4), "clips_per_s": round(rate, 3),
+                         "sigma": round(float(sigma.mean().item()), 4), "clips_per_s": round(rate, 3),
                          "peak_gib": round(peak, 2)}
                 if val_every > 0 and update % val_every == 0:
                     entry["val_loss"] = round(validate(), 5)
@@ -428,16 +574,7 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                     handle.write(json.dumps(entry) + "\n")
                 logger.info("%s", entry)
             if (save_every > 0 and update % save_every == 0) or step == presentations:
-                if full_ft:
-                    from training.weights import save_transformer
-
-                    if getattr(model, "offloader", None) is not None:
-                        model.offloader.offload_all()
-                    save_transformer(model, out / f"full_step{update:06d}.safetensors")
-                    save_transformer(model, latest)
-                else:
-                    save_video_checkpoint(model, out / f"video_lora_step{update:06d}.safetensors")
-                    save_video_checkpoint(model, latest)
+                save_weight_checkpoints(update)
                 torch.save({"optimizer": optimizer.state_dict(),
                             "update": update,
                             "torch_rng": torch.get_rng_state(), "rng": rng.getstate()},
@@ -464,6 +601,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ref-dropout", type=float, default=0.125, help="Fraction of pure-T2V clips.")
     parser.add_argument("--i2v-mode", choices=["ref", "inplace"], default="ref",
                         help="'ref' appends r=1 edit grid; 'inplace' pins frame 0 at r=0 with per-frame timestep.")
+    parser.add_argument("--train-scope", choices=["all", "attn"], default="all",
+                        help="Parameter scope for --full-ft: all weights or attention plus video/time-conditioning I/O.")
+    parser.add_argument("--diff-loss-weight", type=float, default=0.0,
+                        help="Weight for the temporal finite-difference velocity loss (0 disables).")
+    parser.add_argument("--diffusion-forcing-prob", type=float, default=0.0,
+                        help="Probability of sampling independent per-frame sigmas for multi-frame clips.")
+    parser.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant",
+                        help="Post-warmup learning-rate schedule.")
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1,
+                        help="Final learning-rate ratio for --lr-schedule cosine.")
+    parser.add_argument("--ema-decay", type=float, default=0.0,
+                        help="CPU fp32 EMA decay for trainable weights (0 disables).")
     parser.add_argument("--ref-noise-max", type=float, default=0.0,
                         help="Max flow noise sigma applied to clean reference frame (0 disables).")
     parser.add_argument("--pyoco-alpha", type=float, default=0.0,
@@ -511,7 +660,11 @@ def main(argv: list[str] | None = None) -> None:
                   full_ft=args.full_ft, blocks_to_swap=args.blocks_to_swap,
                   pyoco_alpha=args.pyoco_alpha, ref_noise_max=args.ref_noise_max,
                   io_init=args.io_init, image_cache=args.image_cache, image_prob=args.image_prob,
-                  flow_mu=args.flow_mu, flow_cutoff=args.flow_cutoff, i2v_mode=args.i2v_mode)
+                  flow_mu=args.flow_mu, flow_cutoff=args.flow_cutoff, i2v_mode=args.i2v_mode,
+                  train_scope=args.train_scope, diff_loss_weight=args.diff_loss_weight,
+                  diffusion_forcing_prob=args.diffusion_forcing_prob,
+                  lr_schedule=args.lr_schedule, min_lr_ratio=args.min_lr_ratio,
+                  ema_decay=args.ema_decay)
     logger.info("final checkpoint: %s", final)
 
 
