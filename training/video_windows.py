@@ -33,10 +33,62 @@ class Window:
         return int(self.frames.shape[0])
 
 
-def probe_clip(path: Path) -> tuple[int, int, int, float]:
-    """Return ``(frame_count, width, height, avg_fps)`` via decord."""
+def _probe_clip_cv2(path: Path) -> tuple[int, int, int, float]:
+    import cv2
 
-    import decord
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV failed to open clip: {path}")
+    try:
+        total = int(round(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        width = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        height = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if total <= 0 or width <= 0 or height <= 0:
+            raise RuntimeError(f"Invalid video metadata ({total}x{width}x{height}) for {path}")
+        return total, width, height, fps
+    finally:
+        cap.release()
+
+
+def _decode_frames_cv2(path: Path, start: int, frames: int, frame_stride: int):
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV failed to open clip: {path}")
+    try:
+        total = int(round(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        span = 1 + (frames - 1) * frame_stride if frames > 0 else 0
+        if start < 0 or start + span > total:
+            raise ValueError(f"Window [{start}, {start + span}) outside clip of {total} frames: {path}")
+        if frames == 0:
+            return np.empty((0, 0, 0, 3), dtype=np.uint8)
+        if start > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start))
+        selected = []
+        for idx in range(span):
+            if idx % frame_stride == 0:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    raise RuntimeError(f"Failed to read frame {start + idx} from {path}")
+                selected.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            else:
+                if not cap.grab():
+                    raise RuntimeError(f"Failed to seek frame {start + idx} from {path}")
+        return np.stack(selected, axis=0)
+    finally:
+        cap.release()
+
+
+def probe_clip(path: Path) -> tuple[int, int, int, float]:
+    """Return ``(frame_count, width, height, avg_fps)`` via decord or OpenCV."""
+
+    try:
+        import decord
+    except ImportError:
+        return _probe_clip_cv2(path)
 
     reader = decord.VideoReader(str(path), num_threads=2)
     return len(reader), reader[0].shape[1], reader[0].shape[0], float(reader.get_avg_fps())
@@ -122,17 +174,20 @@ def decode_window(
     Returns ``[T, 3, H, W]`` float in ``[-1, 1]``.
     """
 
-    import decord
-
     if frame_stride < 1:
         raise ValueError(f"frame_stride must be >= 1, got {frame_stride}")
-    reader = decord.VideoReader(str(path), num_threads=2)
-    total = len(reader)
-    span = 1 + (frames - 1) * frame_stride if frames > 0 else 0
-    if start < 0 or start + span > total:
-        raise ValueError(f"Window [{start}, {start + span}) outside clip of {total} frames: {path}")
-    indices = [start + i * frame_stride for i in range(frames)]
-    batch = reader.get_batch(indices).asnumpy()  # [T, H, W, 3] uint8
+    try:
+        import decord
+    except ImportError:
+        batch = _decode_frames_cv2(path, start, frames, frame_stride)
+    else:
+        reader = decord.VideoReader(str(path), num_threads=2)
+        total = len(reader)
+        span = 1 + (frames - 1) * frame_stride if frames > 0 else 0
+        if start < 0 or start + span > total:
+            raise ValueError(f"Window [{start}, {start + span}) outside clip of {total} frames: {path}")
+        indices = [start + i * frame_stride for i in range(frames)]
+        batch = reader.get_batch(indices).asnumpy()  # [T, H, W, 3] uint8
     tensor = torch.from_numpy(batch).permute(0, 3, 1, 2).float() / 127.5 - 1.0
     if crop_to_aspect:
         src_height, src_width = tensor.shape[-2:]

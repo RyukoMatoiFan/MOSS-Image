@@ -233,7 +233,8 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
                   skip_layers: list[int] | tuple[int, ...] | None = None,
                   *,
                   i2v_mode: str = "ref",
-                  ref_timestep: torch.Tensor | None = None) -> torch.Tensor:
+                  ref_timestep: torch.Tensor | None = None,
+                  capture_layer: int | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Predict per-frame velocities for one clip.
 
     Args:
@@ -250,9 +251,12 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
             its own modulation timestep (``ref_timestep``, default 0.0), avoiding
             ``r=1`` copy-ghosting and matching Wan 2.2 TI2V / Diffusion Forcing.
         ref_timestep: Optional scalar/1-element timestep for frame 0 in ``"inplace"`` mode.
+        capture_layer: Optional 0-based joint block whose post-block video hidden
+            states are returned for training-only feature distillation.
 
     Returns:
-        Velocity ``[T, C, h, w]`` for every target frame.
+        Velocity ``[T, C, h, w]`` for every target frame. With ``capture_layer``,
+        returns ``(velocity, hidden)`` where hidden is ``[T, h, w, model.dim]``.
     """
 
     from training.model import _linear_dtype, _project_video, _validate_skip_layers, rope_phases
@@ -325,7 +329,13 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
     tokens = torch.cat((video, text), 1)
     if model.training and not tokens.requires_grad:
         tokens.requires_grad_(True)
-    tokens = model._run_layers(tokens, rope, modulation, skipped, token_indices=token_indices)
+    captured = None
+    if capture_layer is None:
+        tokens = model._run_layers(tokens, rope, modulation, skipped, token_indices=token_indices)
+    else:
+        tokens, captured = model._run_layers(
+            tokens, rope, modulation, skipped, token_indices=token_indices, capture_layer=capture_layer,
+        )
     target_tokens = frames * height * width
     predicted = model.final_norm_video(tokens[:, :target_tokens].to(model.final_norm_video.weight.dtype))
     if token_indices is not None:
@@ -336,5 +346,11 @@ def video_forward(model: nn.Module, noisy: torch.Tensor, context: torch.Tensor, 
     else:
         predicted = predicted * (1 + head[:, 1, None]) + head[:, 0, None]
     predicted = model.final_linear_video(predicted.to(_linear_dtype(model.final_linear_video)))
-    return (predicted.transpose(1, 2).reshape(channels, frames, height, width)
-            .permute(1, 0, 2, 3))
+    velocity = (predicted.transpose(1, 2).reshape(channels, frames, height, width)
+                .permute(1, 0, 2, 3))
+    if capture_layer is None:
+        return velocity
+    if captured is None:
+        raise RuntimeError(f"capture_layer {capture_layer} did not produce hidden states.")
+    hidden = captured[:, :target_tokens].reshape(frames, height, width, model.dim)
+    return velocity, hidden

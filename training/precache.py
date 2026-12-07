@@ -72,7 +72,7 @@ def _jobs_from_manifest(path: Path) -> list[dict[str, object]]:
 
     jobs = []
     root = path.parent
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
         row = json.loads(line)

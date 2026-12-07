@@ -112,7 +112,7 @@ def read_index(cache_dir: Path) -> list[dict[str, object]]:
     if not path.is_file():
         raise FileNotFoundError(f"Missing cache index: {path}")
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         if line.strip():
             rows.append(json.loads(line))
     if not rows:

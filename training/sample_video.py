@@ -3,8 +3,9 @@
 Mirrors the image sampler semantics — ``shifted_grid`` sigmas snapped to the
 discrete training grid down to ``0.0``, 50 steps, CFG 3.0 — denoising ALL
 latent frames of a clip jointly through :func:`training.video_model.video_forward`,
-then decoding with either the Wan 2.1 causal 3D VAE (64-ch) or the per-frame
-FLUX.2 VAE (128-ch). The text encoder runs first and is freed before the DiT
+then decoding with the Wan 2.1 causal 3D VAE (64-ch), the per-frame
+FLUX.2 VAE (128-ch), or the causal 3D-inflated FLUX.2 CV-VAE (``flux2_3d``,
+temporally compressed packed 128-ch). The text encoder runs first and is freed before the DiT
 loads to minimize peak VRAM.
 """
 
@@ -17,15 +18,21 @@ from pathlib import Path
 import torch
 
 from training.video_model import (
-    resolve_flux_vae_weights,
     inspect_checkpoint_latent_channels,
     load_video_checkpoint,
+    resolve_flux_vae_weights,
     resolve_text_encoder_weights,
     video_forward,
 )
 from training.video_vae_wrapper import (
-    decode_clip, encode_clip, ensure_wan_vae, latent_statistics, load_wan_vae,
-    normalize_latents, denormalize_latents, pack_video_latents,
+    decode_clip,
+    denormalize_latents,
+    encode_clip,
+    ensure_wan_vae,
+    latent_statistics,
+    load_wan_vae,
+    normalize_latents,
+    pack_video_latents,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +69,10 @@ def first_frame_ref(
     pixels = load_rgb(image_path, width, height).to(next(vae.parameters()).device)
     if vae_kind == "flux2":
         return encode_pixels(vae, pixels.unsqueeze(0))[0]
+    if vae_kind == "flux2_3d":
+        from training.cv_vae import encode_packed_video
+
+        return encode_packed_video(vae, pixels.unsqueeze(0))[0]
     if mean is None or std is None:
         raise ValueError("Wan VAE encoding requires latent statistics (mean, std).")
     frames = pixels.unsqueeze(0).permute(0, 2, 3, 1)  # [1, H, W, 3] in [-1, 1]
@@ -151,6 +162,7 @@ def sample_video(model, prompt_context: torch.Tensor, empty_context: torch.Tenso
                  grid_h: int | None = None, grid_w: int | None = None,
                  df_lag: float = 0.0, freeinit_iters: int = 1,
                  freeinit_freq_ratio: float = 0.25,
+                 latent_frames: int | None = None,
                  device: torch.device) -> torch.Tensor:
     """Euler-sample packed video latents ``[Lt, C, grid_h, grid_w]``."""
 
@@ -167,7 +179,8 @@ def sample_video(model, prompt_context: torch.Tensor, empty_context: torch.Tenso
     if not 0.0 < freeinit_freq_ratio <= 1.0:
         raise ValueError(f"freeinit_freq_ratio must be in (0, 1], got {freeinit_freq_ratio}.")
 
-    latent_frames = frames if model.latent_channels == 128 else 1 + (frames - 1) // 4
+    if latent_frames is None:
+        latent_frames = frames if model.latent_channels == 128 else 1 + (frames - 1) // 4
     generator = torch.Generator(device="cpu").manual_seed(seed)
     noise_shape = (latent_frames, model.latent_channels, grid_h, grid_w)
     x = sample_pyoco_noise(
@@ -246,6 +259,10 @@ def decode_to_frames(
 
         decoded = [decode_latents(vae, frame.unsqueeze(0))[0].float() for frame in latents]
         return torch.stack(decoded, 0).clamp(-1, 1) / 2 + 0.5
+    if vae_kind == "flux2_3d":
+        from training.cv_vae import decode_packed_video
+
+        return decode_packed_video(vae, latents, chunked=True).float().clamp(-1, 1) / 2 + 0.5
 
     from training.latents import unpatchify_latents
 
@@ -277,9 +294,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dit", required=True, type=Path, help="DiT checkpoint (bundle, dir, or safetensors).")
     parser.add_argument("--adapter", type=Path, help="LoRA adapter; <stem>.io.safetensors is loaded beside it if present.")
     parser.add_argument("--bundle", required=True, type=Path, help="MOSS-Image bundle (tokenizer, text encoder, FLUX.2 VAE).")
-    parser.add_argument("--vae", choices=["wan", "flux2"], default=None,
+    parser.add_argument("--vae", choices=["wan", "flux2", "flux2_3d"], default=None,
                         help="VAE backend (auto-detected from checkpoint channels if omitted).")
-    parser.add_argument("--vae-dir", type=Path, default=None, help="Wan VAE directory.")
+    parser.add_argument("--vae-dir", type=Path, default=None, help="Wan VAE directory or CausalFlux2VAE directory.")
     parser.add_argument("--models-dir", type=Path, default=None, help="Directory holding the Wan VAE snapshot.")
     parser.add_argument("--resolution", type=int, default=256)
     parser.add_argument("--width", type=int, default=None,
@@ -331,7 +348,7 @@ def main(argv: list[str] | None = None) -> None:
     # 2) Resolve target latent channels from --vae or adapter I/O file or checkpoint header.
     requested_channels: int | None = None
     if args.vae is not None:
-        requested_channels = 128 if args.vae == "flux2" else 64
+        requested_channels = 128 if args.vae in {"flux2", "flux2_3d"} else 64
     elif args.adapter is not None and args.adapter.with_suffix(".io.safetensors").is_file():
         requested_channels = inspect_checkpoint_latent_channels(args.adapter.with_suffix(".io.safetensors"))
 
@@ -356,9 +373,18 @@ def main(argv: list[str] | None = None) -> None:
         _, _, vae_path = bundle_paths(args.bundle)
         vae = load_vae(vae_path, device, weights_path=resolve_flux_vae_weights(vae_path))
         mean = std = None
+    elif vae_kind == "flux2_3d":
+        from training.cv_vae import load_cv_vae
+
+        if args.vae_dir is None:
+            raise ValueError("--vae-dir is required when --vae flux2_3d.")
+        vae = load_cv_vae(args.vae_dir, device)
+        mean = std = None
     else:
         vae = load_wan_vae(ensure_wan_vae(args.vae_dir, args.models_dir), device)
         mean, std = latent_statistics(vae, device)
+    if vae_kind == "flux2_3d" and (args.frames - 1) % 4:
+        raise ValueError(f"--vae flux2_3d requires --frames of form 1+4k, got {args.frames}.")
     grid_h = height // 16
     grid_w = width // 16
     ref = None
@@ -372,6 +398,7 @@ def main(argv: list[str] | None = None) -> None:
                            grid_h=grid_h, grid_w=grid_w, df_lag=args.df_lag,
                            freeinit_iters=args.freeinit_iters,
                            freeinit_freq_ratio=args.freeinit_freq_ratio,
+                           latent_frames=(args.frames if vae_kind == "flux2" else 1 + (args.frames - 1) // 4),
                            device=device)
     frames = decode_to_frames(latents, vae, mean, std, vae_kind=vae_kind)
     save_video(frames, args.out)

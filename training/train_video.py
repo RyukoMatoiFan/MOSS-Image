@@ -136,7 +136,7 @@ class ClipDataset:
 
     def __init__(self, cache: Path) -> None:
         self.cache = cache
-        self.rows = [json.loads(line) for line in (cache / "index.jsonl").read_text(encoding="utf-8").splitlines() if line]
+        self.rows = [json.loads(line) for line in (cache / "index.jsonl").read_text(encoding="utf-8").split("\n") if line.strip()]
         if not self.rows:
             raise ValueError(f"Empty index: {cache / 'index.jsonl'}")
         missing = [row["file"] for row in self.rows if not (cache / str(row["file"])).is_file()]
@@ -176,7 +176,11 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
           i2v_mode: str = "ref", train_scope: str = "all",
           diff_loss_weight: float = 0.0, diffusion_forcing_prob: float = 0.0,
           lr_schedule: str = "constant", min_lr_ratio: float = 0.1,
-          ema_decay: float = 0.0) -> Path:
+          ema_decay: float = 0.0, keep_named_steps: set[int] | None = None,
+          repa_cache: Path | None = None, repa_layer: int = 14,
+          repa_weight: float = 0.5, repa_loss_type: str = "trd",
+          repa_margin: float = 0.05, repa_cos_weight: float = 0.5,
+          repa_lr: float | None = None, repa_proj_dim: int = 2048) -> Path:
     """Run LoRA or full fine-tuning (FFT); returns the final checkpoint path.
 
     ``full_ft`` trains all bf16 parameters with :class:`FusedAdafactor`
@@ -206,6 +210,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio}.")
     if not 0.0 <= ema_decay < 1.0:
         raise ValueError(f"ema_decay must be in [0, 1), got {ema_decay}.")
+    if repa_cache is not None and (not math.isfinite(repa_weight) or repa_weight < 0.0):
+        raise ValueError(f"repa_weight must be finite and >= 0 when --repa-cache is set, got {repa_weight}.")
+    if repa_loss_type not in {"trd", "cos", "hybrid"}:
+        raise ValueError(f"repa_loss_type must be 'trd', 'cos', or 'hybrid', got {repa_loss_type!r}.")
+    if not math.isfinite(repa_margin) or repa_margin < 0.0:
+        raise ValueError(f"repa_margin must be finite and >= 0, got {repa_margin}.")
+    if repa_loss_type == "hybrid" and not 0.0 <= repa_cos_weight <= 1.0:
+        raise ValueError(f"repa_cos_weight must be in [0, 1], got {repa_cos_weight}.")
+    if repa_lr is not None and (not math.isfinite(repa_lr) or repa_lr < 0.0):
+        raise ValueError(f"repa_lr must be finite and >= 0, got {repa_lr}.")
+    if repa_proj_dim <= 0:
+        raise ValueError(f"repa_proj_dim must be positive, got {repa_proj_dim}.")
 
     io_lr = lr if io_lr is None else io_lr
 
@@ -218,6 +234,28 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             f"video cache ({latent_channels})."
         )
     empty_context = load_file(str(cache / "empty.safetensors"))["context"]
+
+    repa_active = repa_cache is not None and repa_weight > 0.0
+    repa_teacher_dim: int | None = None
+    if repa_active:
+        repa_cache = Path(repa_cache)
+        if not repa_cache.is_dir():
+            raise FileNotFoundError(f"VideoREPA cache directory does not exist: {repa_cache}")
+        first_repa_file = repa_cache / str(dataset.rows[0]["file"])
+        if not first_repa_file.is_file():
+            raise FileNotFoundError(
+                f"VideoREPA teacher shard missing for {dataset.rows[0]['file']}: {first_repa_file}"
+            )
+        from safetensors import safe_open
+
+        with safe_open(str(first_repa_file), framework="pt") as handle:
+            if "repa" not in handle.keys():
+                raise KeyError(f"VideoREPA shard has no 'repa' tensor: {first_repa_file}")
+            teacher_shape = tuple(handle.get_slice("repa").get_shape())
+        if len(teacher_shape) != 4:
+            raise ValueError(f"VideoREPA tensor must be [T, h, w, D], got {teacher_shape} in {first_repa_file}")
+        repa_teacher_dim = int(teacher_shape[-1])
+        logger.info("VideoREPA cache %s teacher_dim=%d first_shape=%s", repa_cache, repa_teacher_dim, teacher_shape)
     torch.manual_seed(seed)
 
     dit_path = resume if (full_ft and resume is not None) else dit
@@ -239,6 +277,8 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         "loaded DiT %s (ckpt_channels=%s, target_channels=%d, full_ft=%s)",
         dit_path, ckpt_channels, latent_channels, full_ft,
     )
+    if repa_active and not 0 <= repa_layer < len(model.layers):
+        raise ValueError(f"repa_layer must be in [0, {len(model.layers)}), got {repa_layer}.")
 
     if full_ft:
         from training.fused_adafactor import FusedAdafactor
@@ -325,6 +365,26 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
         trainable_parameters = [(name, parameter) for name, parameter in model.named_parameters()
                                 if parameter.requires_grad]
 
+    repa_projector: torch.nn.Module | None = None
+    repa_optimizer: torch.optim.AdamW | None = None
+    repa_base_lrs: list[float] = []
+    if repa_active:
+        from training.video_repa import RepaProjector
+
+        if repa_teacher_dim is None:
+            raise RuntimeError("VideoREPA teacher dimension was not initialized.")
+        repa_lr_value = (5.0 * lr) if repa_lr is None else float(repa_lr)
+        # Deliberately detached from the DiT module tree: the projector is a
+        # training-only head and must never enter model/EMA/weight checkpoints.
+        repa_projector = RepaProjector(model.dim, repa_teacher_dim, hidden_dim=repa_proj_dim).float().to(device)
+        repa_projector.train()
+        repa_optimizer = torch.optim.AdamW(repa_projector.parameters(), lr=repa_lr_value, weight_decay=wd)
+        repa_base_lrs = [group["lr"] for group in repa_optimizer.param_groups]
+        logger.info(
+            "VideoREPA active: layer=%d teacher_dim=%d weight=%g loss=%s lr=%g",
+            repa_layer, repa_teacher_dim, repa_weight, repa_loss_type, repa_lr_value,
+        )
+
     flow = FlowMatcher(mu=flow_mu, cutoff=flow_cutoff)
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "train_log.jsonl"
@@ -348,6 +408,12 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 start_update = weights_update + 1
             else:
                 optimizer.load_state_dict(saved["optimizer"])
+                if repa_optimizer is not None and repa_projector is not None:
+                    if "repa_projector" in saved and "repa_optimizer" in saved:
+                        repa_projector.load_state_dict(saved["repa_projector"])
+                        repa_optimizer.load_state_dict(saved["repa_optimizer"])
+                    else:
+                        logger.warning("trainer_state.pt has no VideoREPA state; using a fresh projector")
                 start_update = state_update + 1
             torch.set_rng_state(saved["torch_rng"].cpu())
             rng.setstate(saved["rng"])
@@ -365,6 +431,8 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
     started = time.perf_counter()
     optimizer.zero_grad(set_to_none=True)
     loss_sum = 0.0
+    repa_loss_sum = 0.0
+    repa_micro_count = 0
     total_updates = start_update - 1 + steps
     ema_shadow = {
         name: parameter.detach().float().cpu().clone()
@@ -431,15 +499,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             )
 
     def save_weight_checkpoints(update_index: int) -> None:
+        write_named = keep_named_steps is None or update_index in keep_named_steps
         if full_ft:
             from training.weights import save_transformer
 
             if getattr(model, "offloader", None) is not None:
                 model.offloader.offload_all()
-            save_transformer(model, out / f"full_step{update_index:06d}.safetensors")
+            if write_named:
+                save_transformer(model, out / f"full_step{update_index:06d}.safetensors")
             save_transformer(model, latest)
         else:
-            save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}.safetensors")
+            if write_named:
+                save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}.safetensors")
             save_video_checkpoint(model, latest)
         if not ema_shadow:
             return
@@ -450,15 +521,17 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                     shadow = ema_shadow.get(name)
                     if shadow is None:
                         continue
-                    live_weights[name] = parameter.detach().clone()
+                    live_weights[name] = parameter.detach().cpu().clone()
                     parameter.copy_(shadow.to(device=parameter.device, dtype=parameter.dtype))
             if full_ft:
                 from training.weights import save_transformer
 
-                save_transformer(model, out / f"full_step{update_index:06d}_ema.safetensors")
+                if write_named:
+                    save_transformer(model, out / f"full_step{update_index:06d}_ema.safetensors")
                 save_transformer(model, out / "latest_ema.safetensors")
             else:
-                save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}_ema.safetensors")
+                if write_named:
+                    save_video_checkpoint(model, out / f"video_lora_step{update_index:06d}_ema.safetensors")
                 save_video_checkpoint(model, out / "latest_ema.safetensors")
         finally:
             with torch.no_grad():
@@ -485,14 +558,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             if image_cursor >= len(image_order):
                 rng.shuffle(image_order)
                 image_cursor = 0
-            clip = image_dataset[image_order[image_cursor]]
+            clip_index = image_order[image_cursor]
+            clip = image_dataset[clip_index]
+            clip_row = image_dataset.rows[clip_index]
             image_cursor += 1
             ref = None
         else:
             if cursor >= len(order):
                 rng.shuffle(order)
                 cursor = 0
-            clip = dataset[order[cursor]]
+            clip_index = order[cursor]
+            clip = dataset[clip_index]
+            clip_row = dataset.rows[clip_index]
             cursor += 1
             ref = None if rng.random() < ref_dropout else clip["ref"].to(device)
         ref_timestep = None
@@ -519,10 +596,16 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
             noisy, velocity_target = flow.noisy_latent(clean, sigma, noise)
         if full_ft and getattr(model, "offloader", None) is not None:
             model.offloader.begin_forward()
-        predicted = video_forward(
+        capture = repa_layer if (repa_active and not use_image) else None
+        forward_output = video_forward(
             model, noisy[0], context, flow.timestep(sigma), ref=ref,
-            i2v_mode=i2v_mode, ref_timestep=ref_timestep,
+            i2v_mode=i2v_mode, ref_timestep=ref_timestep, capture_layer=capture,
         )
+        if capture is None:
+            predicted = forward_output
+            hidden = None
+        else:
+            predicted, hidden = forward_output
         if i2v_mode == "inplace" and ref is not None and predicted.shape[0] > 1:
             pred_loss = predicted[1:]
             targ_loss = velocity_target[0, 1:]
@@ -536,7 +619,32 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 (targ_loss[1:] - targ_loss[:-1]).float(),
             )
             loss = loss + diff_loss_weight * diff_loss
-        (loss / accum).backward()
+        total_loss = loss
+        if capture is not None:
+            from training.video_repa import align_student_to_teacher_grid, compute_repa_loss
+
+            if repa_projector is None or hidden is None or repa_cache is None:
+                raise RuntimeError("VideoREPA capture is active without a projector/cache.")
+            teacher_path = repa_cache / str(clip_row["file"])
+            if not teacher_path.is_file():
+                raise FileNotFoundError(
+                    f"VideoREPA teacher shard missing for {clip_row['file']}: {teacher_path}"
+                )
+            teacher = load_file(str(teacher_path))["repa"].to(device)
+            if teacher.ndim != 4:
+                raise ValueError(f"VideoREPA tensor must be [T, h, w, D], got {tuple(teacher.shape)} in {teacher_path}")
+            projected = repa_projector(hidden)
+            projected = align_student_to_teacher_grid(
+                projected, tuple(int(dim) for dim in teacher.shape[:3]),
+            )
+            repa_loss = compute_repa_loss(
+                projected, teacher, loss_type=repa_loss_type,
+                margin=repa_margin, cos_weight=repa_cos_weight,
+            )
+            total_loss = loss + repa_weight * repa_loss
+            repa_loss_sum += float(repa_loss.detach().float().cpu())
+            repa_micro_count += 1
+        (total_loss / accum).backward()
         loss_sum += loss.item()
         if step % accum == 0:
             if full_ft:
@@ -554,6 +662,13 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 )
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+            if repa_optimizer is not None and repa_projector is not None and repa_micro_count > 0:
+                lr_scale = _lr_scale(update, total_updates, warmup_updates, lr_schedule, min_lr_ratio)
+                for group, base in zip(repa_optimizer.param_groups, repa_base_lrs):
+                    group["lr"] = base * lr_scale
+                torch.nn.utils.clip_grad_norm_(repa_projector.parameters(), grad_clip)
+                repa_optimizer.step()
+                repa_optimizer.zero_grad(set_to_none=True)
             update_ema_shadow(update)
             if device.type == "cuda" and (
                 torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) > 2 * 2**30
@@ -568,6 +683,10 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                                    else optimizer.param_groups[0]["lr"]),
                          "sigma": round(float(sigma.mean().item()), 4), "clips_per_s": round(rate, 3),
                          "peak_gib": round(peak, 2)}
+                if repa_optimizer is not None:
+                    entry["repa_loss"] = (
+                        round(repa_loss_sum / repa_micro_count, 5) if repa_micro_count > 0 else None
+                    )
                 if val_every > 0 and update % val_every == 0:
                     entry["val_loss"] = round(validate(), 5)
                 with log_path.open("a", encoding="utf-8") as handle:
@@ -575,11 +694,18 @@ def train(cache: Path, dit: Path, out: Path, *, steps: int, lr: float, rank: int
                 logger.info("%s", entry)
             if (save_every > 0 and update % save_every == 0) or step == presentations:
                 save_weight_checkpoints(update)
-                torch.save({"optimizer": optimizer.state_dict(),
-                            "update": update,
-                            "torch_rng": torch.get_rng_state(), "rng": rng.getstate()},
-                           out / "trainer_state.pt")
+                trainer_state = {"optimizer": optimizer.state_dict(),
+                                 "update": update,
+                                 "torch_rng": torch.get_rng_state(), "rng": rng.getstate()}
+                if repa_optimizer is not None and repa_projector is not None:
+                    trainer_state["repa_projector"] = {
+                        key: value.detach().cpu() for key, value in repa_projector.state_dict().items()
+                    }
+                    trainer_state["repa_optimizer"] = repa_optimizer.state_dict()
+                torch.save(trainer_state, out / "trainer_state.pt")
             loss_sum = 0.0
+            repa_loss_sum = 0.0
+            repa_micro_count = 0
     if full_ft:
         optimizer.close()
     return latest
@@ -613,6 +739,21 @@ def main(argv: list[str] | None = None) -> None:
                         help="Final learning-rate ratio for --lr-schedule cosine.")
     parser.add_argument("--ema-decay", type=float, default=0.0,
                         help="CPU fp32 EMA decay for trainable weights (0 disables).")
+    parser.add_argument("--repa-cache", type=Path, default=None,
+                        help="Optional offline VideoREPA teacher cache from training.video_repa.")
+    parser.add_argument("--repa-layer", type=int, default=14,
+                        help="0-based DiT block tapped for VideoREPA hidden-state distillation.")
+    parser.add_argument("--repa-weight", type=float, default=0.5,
+                        help="VideoREPA loss weight when --repa-cache is set (0 disables).")
+    parser.add_argument("--repa-loss-type", choices=["trd", "cos", "hybrid"], default="trd",
+                        help="Token-relation distillation, cosine alignment, or a weighted hybrid.")
+    parser.add_argument("--repa-margin", type=float, default=0.05, help="TRD hinge margin.")
+    parser.add_argument("--repa-cos-weight", type=float, default=0.5,
+                        help="Cosine blend weight for --repa-loss-type hybrid.")
+    parser.add_argument("--repa-lr", type=float, default=None,
+                        help="Learning rate for the fp32 REPA projector AdamW (default: 5x --lr).")
+    parser.add_argument("--repa-proj-dim", type=int, default=2048,
+                        help="Hidden width of the training-only REPA projector MLP.")
     parser.add_argument("--ref-noise-max", type=float, default=0.0,
                         help="Max flow noise sigma applied to clean reference frame (0 disables).")
     parser.add_argument("--pyoco-alpha", type=float, default=0.0,
@@ -623,6 +764,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Upper truncation cutoff for FlowMatcher in (0, 1].")
     parser.add_argument("--cfg-dropout", type=float, default=0.1, help="Fraction of empty-context clips.")
     parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--keep-named-steps", type=str, default=None,
+                        help="Optional comma-separated update numbers for named step checkpoints ('none' keeps only latest).")
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient-norm clip for LoRA AdamW.")
@@ -664,7 +807,17 @@ def main(argv: list[str] | None = None) -> None:
                   train_scope=args.train_scope, diff_loss_weight=args.diff_loss_weight,
                   diffusion_forcing_prob=args.diffusion_forcing_prob,
                   lr_schedule=args.lr_schedule, min_lr_ratio=args.min_lr_ratio,
-                  ema_decay=args.ema_decay)
+                  ema_decay=args.ema_decay,
+                  keep_named_steps=(
+                      None if args.keep_named_steps is None else (
+                          set() if args.keep_named_steps.strip().lower() in {"", "none"}
+                          else {int(x.strip()) for x in args.keep_named_steps.split(",") if x.strip()}
+                      )
+                  ),
+                  repa_cache=args.repa_cache, repa_layer=args.repa_layer,
+                  repa_weight=args.repa_weight, repa_loss_type=args.repa_loss_type,
+                  repa_margin=args.repa_margin, repa_cos_weight=args.repa_cos_weight,
+                  repa_lr=args.repa_lr, repa_proj_dim=args.repa_proj_dim)
     logger.info("final checkpoint: %s", final)
 
 

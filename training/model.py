@@ -681,9 +681,22 @@ class MOSSImageTransformer(nn.Module):
         skipped: frozenset[int],
         cu_seqlens: torch.Tensor | None = None,
         token_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run joint blocks with swapping and selective checkpointing."""
+        capture_layer: int | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run joint blocks with swapping and selective checkpointing.
 
+        When ``capture_layer`` is provided, also return the token states after
+        that block for training-only feature distillation.
+        """
+
+        if capture_layer is not None:
+            if not 0 <= capture_layer < len(self.layers):
+                raise ValueError(
+                    f"capture_layer must be in [0, {len(self.layers)}), got {capture_layer}."
+                )
+            if capture_layer in skipped:
+                raise ValueError(f"capture_layer {capture_layer} cannot be in skipped layers.")
+        captured: torch.Tensor | None = None
         swap_boundary = len(self.layers) - getattr(self, "blocks_to_swap", 0)
         block_swap_manager = getattr(self, "block_swap_manager", None)
         ring_offloader = getattr(self, "offloader", None)
@@ -741,6 +754,12 @@ class MOSSImageTransformer(nn.Module):
                 tokens = checkpoint(layer, *inputs, use_reentrant=False)
             else:
                 tokens = layer(*inputs)
+            if layer_index == capture_layer:
+                captured = tokens
+        if capture_layer is not None:
+            if captured is None:
+                raise RuntimeError(f"capture_layer {capture_layer} did not produce hidden states.")
+            return tokens, captured
         return tokens
 
 

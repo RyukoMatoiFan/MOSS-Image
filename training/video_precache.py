@@ -11,6 +11,8 @@ Each clip yields up to ``--windows-per-clip`` windows. Depending on ``--vae``:
   ``Lt = 1 + (T - 1) // 4``.
 * ``flux2``: encodes each frame independently with the bundle's FLUX.2 VAE,
   2x2-packs to 128 channels and batch-norm whitens, giving ``[T, 128, h, w]``.
+* ``flux2_3d``: encodes with a saved causal 3D-inflated FLUX.2 CV-VAE, giving
+  temporally compressed ``[Lt, 128, h, w]`` tokens for the native model.
 
 Every window is stored as one safetensors shard::
 
@@ -35,7 +37,12 @@ from safetensors.torch import load_file, save_file
 
 from training.video_model import resolve_flux_vae_weights, resolve_text_encoder_weights
 from training.video_vae_wrapper import (
-    encode_clip, ensure_wan_vae, latent_statistics, load_wan_vae, normalize_latents, pack_video_latents,
+    encode_clip,
+    ensure_wan_vae,
+    latent_statistics,
+    load_wan_vae,
+    normalize_latents,
+    pack_video_latents,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,7 +54,7 @@ def read_manifest(path: Path) -> list[dict[str, object]]:
 
     jobs = []
     root = path.parent
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -89,8 +96,8 @@ def precache_videos(
     from training.vae import load_vae
     from training.video_windows import sample_windows
 
-    if vae_kind not in {"wan", "flux2"}:
-        raise ValueError(f"Unsupported --vae {vae_kind!r}; expected 'wan' or 'flux2'.")
+    if vae_kind not in {"wan", "flux2", "flux2_3d"}:
+        raise ValueError(f"Unsupported --vae {vae_kind!r}; expected 'wan', 'flux2', or 'flux2_3d'.")
     if limit > 0:
         jobs = jobs[:limit]
     if (output / "index.jsonl").exists():
@@ -99,6 +106,15 @@ def precache_videos(
         vae = load_wan_vae(vae_path, device)
         mean, std = latent_statistics(vae, device)
         latent_channels = 64
+    elif vae_kind == "flux2_3d":
+        if (frames - 1) % 4:
+            raise ValueError(f"flux2_3d requires frame counts of form 1+4k, got {frames}.")
+        from training.cv_vae import load_cv_vae
+
+        vae = load_cv_vae(vae_path, device)
+        mean = std = None
+        patch_h, patch_w = vae.config.patch_size
+        latent_channels = int(patch_h * patch_w * vae.config.latent_channels)
     else:
         vae = load_vae(vae_path, device, weights_path=resolve_flux_vae_weights(vae_path))
         mean = std = None
@@ -128,6 +144,10 @@ def precache_videos(
                     latents = encode_clip(vae, window.frames.to(device).permute(0, 2, 3, 1))
                     latents = normalize_latents(latents, mean, std)
                     packed = pack_video_latents(latents).to(torch.bfloat16).cpu()  # [Lt, 64, h, w]
+                elif vae_kind == "flux2_3d":
+                    from training.cv_vae import encode_packed_video
+
+                    packed = encode_packed_video(vae, window.frames.to(device)).to(torch.bfloat16).cpu()  # [Lt, 128, h, w]
                 else:
                     packed = encode_pixels(vae, window.frames.to(device)).to(torch.bfloat16).cpu()  # [T, 128, h, w]
                 ref = packed[0].clone()  # clean first latent frame (I2V conditioning)
@@ -138,11 +158,12 @@ def precache_videos(
                     "window_start": window.start, "frames": window.num_frames,
                     "frame_stride": frame_stride,
                     "latent_frames": int(packed.shape[0]), "latent_channels": latent_channels,
-                    "vae": vae_kind, "height": window.height, "width": window.width,
+                    "vae": vae_kind, "vae_kind": vae_kind, "height": window.height, "width": window.width,
                     "motion": round(window.motion, 6),
                 }, ensure_ascii=False), encoding="utf-8")
                 rows.append({
                     "file": name, "latent": list(packed.shape), "vae": vae_kind,
+                    "vae_kind": vae_kind,
                     "latent_channels": latent_channels, "height": window.height,
                     "width": window.width, "frames": window.num_frames,
                 })
@@ -163,7 +184,7 @@ def add_text_contexts(output: Path, bundle: Path, device: torch.device) -> None:
     from training.text import bundle_paths, iter_encode_prompts
 
     tokenizer_path, text_path, _ = bundle_paths(bundle)
-    rows = [json.loads(line) for line in (output / "index.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    rows = [json.loads(line) for line in (output / "index.jsonl").read_text(encoding="utf-8").split("\n") if line.strip()]
     prompts = [json.loads((output / f"{str(row['file'])}.json").read_text(encoding="utf-8"))["prompt"]
                for row in rows]
 
@@ -187,10 +208,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Precache video latents for MOSS-Image video training.")
     parser.add_argument("--manifest", required=True, type=Path, help="JSONL of {video, caption} rows.")
     parser.add_argument("--out", required=True, type=Path, help="Cache directory (must not exist).")
-    parser.add_argument("--vae", choices=["wan", "flux2"], default="wan",
-                        help="VAE backend: 'wan' (64-ch 3D causal) or 'flux2' (128-ch per-frame).")
+    parser.add_argument("--vae", choices=["wan", "flux2", "flux2_3d"], default="wan",
+                        help="VAE backend: 'wan' (64-ch 3D causal), 'flux2' (128-ch per-frame), or 'flux2_3d' (128-ch causal).")
     parser.add_argument("--vae-dir", type=Path, default=None,
-                        help="Wan VAE snapshot dir (or auto-resolves under --models-dir).")
+                        help="Wan VAE snapshot dir, or saved CausalFlux2VAE dir for --vae flux2_3d.")
     parser.add_argument("--models-dir", type=Path, default=None,
                         help="Directory where the Wan VAE snapshot is stored/downloaded.")
     parser.add_argument("--resolution", type=int, default=256, help="Pixel budget side: budget = resolution^2.")
@@ -225,6 +246,10 @@ def main(argv: list[str] | None = None) -> None:
         from training.text import bundle_paths
 
         _, _, vae_path = bundle_paths(args.bundle)
+    elif args.vae == "flux2_3d":
+        if args.vae_dir is None:
+            parser.error("--vae-dir is required when --vae flux2_3d.")
+        vae_path = args.vae_dir
     else:
         vae_path = ensure_wan_vae(args.vae_dir, args.models_dir)
     buckets = None
