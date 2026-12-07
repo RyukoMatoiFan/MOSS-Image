@@ -413,3 +413,71 @@ def test_stage1_to_stage2_transition_and_disc_accum(tmp_path: Path) -> None:
     assert all(r["stage"] == 2 for r in log_rows)
     assert all("d_loss" in r for r in log_rows)
 
+
+def test_periodic_val_eval_multiclip_and_prefetch(tmp_path: Path) -> None:
+    from training.train_cv_vae import CVVAETrainConfig, VideoClipLibrary, evaluate_cv_vae, train
+
+    vid_dir = tmp_path / "videos"
+    vid_dir.mkdir()
+    _write_tiny_video(vid_dir / "clip_a.mp4", frames=9, size=32)
+    _write_tiny_video(vid_dir / "clip_b.mp4", frames=9, size=32)
+
+    source = VideoClipLibrary(video_dir=vid_dir, seed=21)
+    val_source = VideoClipLibrary(video_dir=vid_dir, seed=22)
+    teacher, model = make_pair(109)
+    out_dir = tmp_path / "run"
+    backup_dir = tmp_path / "backup"
+
+    train(
+        model,
+        teacher,
+        source,
+        out_dir,
+        CVVAETrainConfig(
+            stage=1,
+            steps=2,
+            batch_size=1,
+            frames=5,
+            crop_sizes=(32,),
+            image_prob=0.0,
+            dtype="fp32",
+            lr=1e-4,
+            warmup_steps=1,
+            accum=1,
+            lpips_weight=0.0,
+            save_every=2,
+            log_every=1,
+            eval_every=1,
+            eval_clips=3,
+            eval_lengths=(1, 5),
+            prefetch_workers=2,
+            backup_dir=backup_dir,
+        ),
+        torch.device("cpu"),
+        val_source=val_source,
+    )
+    assert len(source._frame_counts) >= 1
+    val_rows = [json.loads(line) for line in (out_dir / "val_log.jsonl").read_text().splitlines() if line.strip()]
+    assert [r["step"] for r in val_rows] == [1, 2]
+    assert val_rows[0]["metrics"]["t1"]["clips"] == 3
+    assert val_rows[0]["metrics"]["t5"]["clips"] == 3
+    assert (out_dir / "val_eval/step_000001/eval_t5_grid.png").is_file()
+    assert (backup_dir / "val_log.jsonl").is_file()
+    assert (backup_dir / "val_eval/step_000002/eval_t5_grid.png").is_file()
+
+    # Standalone multi-clip evaluate_cv_vae
+    metrics = evaluate_cv_vae(
+        model,
+        teacher,
+        val_source,
+        tmp_path / "gate_eval",
+        torch.device("cpu"),
+        crop_sizes=(32,),
+        lengths=(1, 5),
+        num_clips=4,
+        seed=7,
+    )
+    assert metrics["t1"]["clips"] == 4
+    assert metrics["t5"]["clips"] == 4
+
+

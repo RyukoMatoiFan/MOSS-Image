@@ -19,8 +19,10 @@ import json
 import logging
 import math
 import os
+import queue
 import random
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -187,6 +189,14 @@ class VideoClipLibrary:
         if not self.videos and not self.images:
             raise ValueError("At least one video or image source is required.")
         self.rng = random.Random(seed)
+        self._frame_counts: dict[Path, int] = {}
+
+    def _probe_frames(self, path: Path) -> int:
+        count = self._frame_counts.get(path)
+        if count is None:
+            count, _, _, _ = probe_clip(path)
+            self._frame_counts[path] = int(count)
+        return count
 
     def _random_crop(self, frames: torch.Tensor, size: int, margin: int = 16) -> torch.Tensor:
         if frames.shape[-1] == size and frames.shape[-2] == size:
@@ -206,7 +216,7 @@ class VideoClipLibrary:
         for _ in range(max(8, len(self.videos) * 2)):
             path = self.rng.choice(self.videos)
             try:
-                total, _, _, _ = probe_clip(path)
+                total = self._probe_frames(path)
                 if total < frames:
                     continue
                 start = self.rng.randint(0, total - frames)
@@ -485,8 +495,78 @@ class CVVAETrainConfig:
     dec_align_weight: float = 1.0
     sample_posterior: bool = True
     save_every: int = 100
+    log_every: int = 50
+    eval_every: int = 0
+    eval_clips: int = 16
+    eval_lengths: tuple[int, ...] = (1, 17)
+    prefetch_workers: int = 0
     seed: int = 0
     backup_dir: Path | None = None
+
+
+class _BatchPrefetcher:
+    """Single-producer background prefetcher that overlaps CPU video decode with GPU steps."""
+
+    def __init__(
+        self,
+        source: VideoClipLibrary,
+        batch_size: int,
+        frames: int,
+        crop_sizes: tuple[int, ...],
+        image_prob: float,
+        total_batches: int,
+        queue_size: int = 4,
+    ) -> None:
+        self._source = source
+        self._batch_size = batch_size
+        self._frames = frames
+        self._crop_sizes = crop_sizes
+        self._image_prob = image_prob
+        self._total = total_batches
+        self._queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(2, queue_size))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="cv-vae-prefetch", daemon=True)
+        self._thread.start()
+
+    def _put(self, item: tuple[str, Any]) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        try:
+            for _ in range(self._total):
+                if self._stop.is_set():
+                    return
+                batch = self._source.sample_batch(
+                    self._batch_size,
+                    self._frames,
+                    self._crop_sizes,
+                    self._image_prob,
+                )
+                if not self._put(("ok", batch)):
+                    return
+        except BaseException as exc:
+            self._put(("err", exc))
+
+    def next_batch(self) -> dict[str, Any]:
+        kind, payload = self._queue.get()
+        if kind == "err":
+            raise payload
+        return payload
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=5.0)
 
 
 def _state_cpu(module: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -573,10 +653,17 @@ def save_training_checkpoint(
 
 
 def backup_latest(out: Path, backup_dir: Path) -> None:
-    """Atomically mirror the latest checkpoint files and training log."""
+    """Atomically mirror the latest checkpoint files, logs, and val grids."""
 
     backup_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("config.json", "latest.safetensors", "latest_ema.safetensors", "trainer_state.pt", "train_log.jsonl"):
+    for name in (
+        "config.json",
+        "latest.safetensors",
+        "latest_ema.safetensors",
+        "trainer_state.pt",
+        "train_log.jsonl",
+        "val_log.jsonl",
+    ):
         source = out / name
         if not source.is_file():
             continue
@@ -584,6 +671,19 @@ def backup_latest(out: Path, backup_dir: Path) -> None:
         tmp = backup_dir / (name + ".tmp")
         shutil.copy2(source, tmp)
         os.replace(tmp, target)
+    val_eval = out / "val_eval"
+    if val_eval.is_dir():
+        for src in val_eval.rglob("*"):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(out)
+            dst = backup_dir / rel
+            if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.name + ".tmp")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
 
 
 def _move_optimizer_state(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
@@ -620,6 +720,7 @@ def train(
     device: torch.device,
     *,
     resume: Path | None = None,
+    val_source: VideoClipLibrary | None = None,
 ) -> Path:
     """Train a ``CausalFlux2VAE`` and return the output checkpoint directory."""
 
@@ -752,93 +853,174 @@ def train(
     if disc_optimizer is not None:
         disc_optimizer.zero_grad(set_to_none=True)
 
-    for micro in range(start_update * config.accum, config.steps * config.accum):
-        update = micro // config.accum + 1
-        scale = lr_scale(update, config.steps, config.warmup_steps, config.min_lr_ratio)
-        for group in optimizer.param_groups:
-            group["lr"] = config.lr * scale
-        if disc_optimizer is not None:
-            for group in disc_optimizer.param_groups:
-                group["lr"] = (config.disc_lr or config.lr) * scale
+    val_log_path = out / "val_log.jsonl"
+    remaining_micro = (config.steps - start_update) * config.accum
+    prefetcher = (
+        _BatchPrefetcher(
+            source,
+            config.batch_size,
+            frames,
+            crop_sizes,
+            config.image_prob,
+            total_batches=remaining_micro,
+            queue_size=max(2, config.prefetch_workers * 2),
+        )
+        if config.prefetch_workers > 0 and remaining_micro > 0
+        else None
+    )
+    t_log = time.time()
+    updates_since_log = 0
+    try:
+        for micro in range(start_update * config.accum, config.steps * config.accum):
+            update = micro // config.accum + 1
+            scale = lr_scale(update, config.steps, config.warmup_steps, config.min_lr_ratio)
+            for group in optimizer.param_groups:
+                group["lr"] = config.lr * scale
+            if disc_optimizer is not None:
+                for group in disc_optimizer.param_groups:
+                    group["lr"] = (config.disc_lr or config.lr) * scale
 
-        batch = source.sample_batch(config.batch_size, frames, crop_sizes, config.image_prob)
-        pixels = batch["pixels"].to(device=device, dtype=torch.float32)
-        autocast_enabled = use_bf16 and device.type in {"cuda", "cpu"}
-        gan_active = discriminator is not None and update >= config.gan_start_step
-        if gan_active:
-            for param in discriminator.parameters():
-                param.requires_grad_(False)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-            total, metrics, recon, _ = cv_vae_generator_losses(
-                model,
-                teacher,
-                pixels,
-                perceptual=perceptual,
-                lpips_weight=config.lpips_weight,
-                lpips_frames=config.lpips_frames,
-                tdiff_weight=config.tdiff_weight,
-                kl_weight=config.kl_weight,
-                enc_align_weight=config.enc_align_weight,
-                dec_align_weight=config.dec_align_weight,
-                sample_posterior=config.sample_posterior,
+            batch = (
+                prefetcher.next_batch()
+                if prefetcher is not None
+                else source.sample_batch(config.batch_size, frames, crop_sizes, config.image_prob)
             )
+            pixels = batch["pixels"].to(device=device, dtype=torch.float32)
+            autocast_enabled = use_bf16 and device.type in {"cuda", "cpu"}
+            gan_active = discriminator is not None and update >= config.gan_start_step
             if gan_active:
-                fake_logits = discriminator(recon)
-                g_loss = hinge_generator_loss(fake_logits)
-                weight = (
-                    adaptive_gan_weight(total, g_loss, model.decoder.conv_out.weight)
-                    if config.gan_adaptive
-                    else torch.ones((), device=device)
-                )
-                total = total + config.gan_weight * weight * g_loss
-                metrics["g_loss"] = g_loss.detach()
-                metrics["gan_weight"] = weight.detach() if isinstance(weight, torch.Tensor) else torch.tensor(weight)
-
-        (total.float() / config.accum).backward()
-
-        d_loss_value = None
-        if gan_active:
-            for param in discriminator.parameters():
-                param.requires_grad_(True)
+                for param in discriminator.parameters():
+                    param.requires_grad_(False)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                real_logits = discriminator(pixels)
-                fake_logits_detached = discriminator(recon.detach())
-                d_loss = hinge_discriminator_loss(real_logits, fake_logits_detached)
-            (d_loss.float() / config.accum).backward()
-            d_loss_value = d_loss.detach()
+                total, metrics, recon, _ = cv_vae_generator_losses(
+                    model,
+                    teacher,
+                    pixels,
+                    perceptual=perceptual,
+                    lpips_weight=config.lpips_weight,
+                    lpips_frames=config.lpips_frames,
+                    tdiff_weight=config.tdiff_weight,
+                    kl_weight=config.kl_weight,
+                    enc_align_weight=config.enc_align_weight,
+                    dec_align_weight=config.dec_align_weight,
+                    sample_posterior=config.sample_posterior,
+                )
+                if gan_active:
+                    fake_logits = discriminator(recon)
+                    g_loss = hinge_generator_loss(fake_logits)
+                    weight = (
+                        adaptive_gan_weight(total, g_loss, model.decoder.conv_out.weight)
+                        if config.gan_adaptive
+                        else torch.ones((), device=device)
+                    )
+                    total = total + config.gan_weight * weight * g_loss
+                    metrics["g_loss"] = g_loss.detach()
+                    metrics["gan_weight"] = weight.detach() if isinstance(weight, torch.Tensor) else torch.tensor(weight)
 
-        if (micro + 1) % config.accum == 0:
-            if config.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(trainable, config.grad_clip)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            if disc_optimizer is not None and gan_active:
+            (total.float() / config.accum).backward()
+
+            d_loss_value = None
+            if gan_active:
+                for param in discriminator.parameters():
+                    param.requires_grad_(True)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
+                    real_logits = discriminator(pixels)
+                    fake_logits_detached = discriminator(recon.detach())
+                    d_loss = hinge_discriminator_loss(real_logits, fake_logits_detached)
+                (d_loss.float() / config.accum).backward()
+                d_loss_value = d_loss.detach()
+
+            if (micro + 1) % config.accum == 0:
                 if config.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(discriminator.parameters(), config.grad_clip)
-                disc_optimizer.step()
-                disc_optimizer.zero_grad(set_to_none=True)
-            if ema is not None:
-                _update_ema(ema, model, config.ema_decay)
+                    torch.nn.utils.clip_grad_norm_(trainable, config.grad_clip)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                if disc_optimizer is not None and gan_active:
+                    if config.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(discriminator.parameters(), config.grad_clip)
+                    disc_optimizer.step()
+                    disc_optimizer.zero_grad(set_to_none=True)
+                if ema is not None:
+                    _update_ema(ema, model, config.ema_decay)
 
-            row = {
-                "step": update,
-                "stage": config.stage,
-                "lr": optimizer.param_groups[0]["lr"],
-                "loss": float(total.detach().float().cpu()),
-                "is_image": bool(batch["is_image"]),
-                "frames": int(batch["frames"]),
-                "crop_size": int(batch["crop_size"]),
-                **{key: float(value.detach().float().cpu()) for key, value in metrics.items()},
-            }
-            if d_loss_value is not None:
-                row["d_loss"] = float(d_loss_value.float().cpu())
-            write_log(row)
-            if update % max(1, config.save_every) == 0 or update == config.steps:
-                save_all(update)
-                logger.info("saved CV-VAE checkpoint at update %d", update)
+                row = {
+                    "step": update,
+                    "stage": config.stage,
+                    "lr": optimizer.param_groups[0]["lr"],
+                    "loss": float(total.detach().float().cpu()),
+                    "is_image": bool(batch["is_image"]),
+                    "frames": int(batch["frames"]),
+                    "crop_size": int(batch["crop_size"]),
+                    **{key: float(value.detach().float().cpu()) for key, value in metrics.items()},
+                }
+                if d_loss_value is not None:
+                    row["d_loss"] = float(d_loss_value.float().cpu())
+                write_log(row)
+                updates_since_log += 1
+                if (
+                    update == 1
+                    or update == config.steps
+                    or (config.log_every > 0 and update % config.log_every == 0)
+                ):
+                    dt = max(1e-6, time.time() - t_log) / max(1, updates_since_log)
+                    t_log = time.time()
+                    updates_since_log = 0
+                    logger.info(
+                        "[stage%d step %d/%d] loss=%.4f l1=%.4f lpips=%.4f tdiff=%.4f enc=%.4f dec=%.4f lr=%.2e (%.2fs/upd)",
+                        config.stage,
+                        update,
+                        config.steps,
+                        row["loss"],
+                        row.get("l1", 0.0),
+                        row.get("lpips", 0.0),
+                        row.get("tdiff", 0.0),
+                        row.get("enc_align", 0.0),
+                        row.get("dec_align", 0.0),
+                        row["lr"],
+                        dt,
+                    )
+                if (
+                    val_source is not None
+                    and config.eval_every > 0
+                    and (update % config.eval_every == 0 or update == config.steps)
+                ):
+                    try:
+                        val_metrics = evaluate_cv_vae(
+                            model,
+                            teacher,
+                            val_source,
+                            out / "val_eval" / f"step_{update:06d}",
+                            device,
+                            batch_size=1,
+                            crop_sizes=(crop_sizes[0],),
+                            lengths=config.eval_lengths,
+                            num_clips=config.eval_clips,
+                            seed=config.seed,
+                        )
+                    finally:
+                        _set_train_mode(model, freeze_encoder)
+                    with val_log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps({"step": update, "stage": config.stage, "metrics": val_metrics}, ensure_ascii=False)
+                            + "\n"
+                        )
+                    summary = " | ".join(
+                        f"{k}(psnr={v['psnr']:.2f}, r2={v['latent_r2']:.4f}"
+                        + (f", ssim={v['ssim']:.3f}" if "ssim" in v else "")
+                        + ")"
+                        for k, v in val_metrics.items()
+                        if isinstance(v, dict) and "psnr" in v
+                    )
+                    logger.info("[val stage%d step %d] %s", config.stage, update, summary)
+                    if config.backup_dir is not None and update % max(1, config.save_every) != 0 and update != config.steps:
+                        backup_latest(out, Path(config.backup_dir))
+                if update % max(1, config.save_every) == 0 or update == config.steps:
+                    save_all(update)
+                    logger.info("saved CV-VAE checkpoint at update %d", update)
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
 
-    if config.steps % 1 == 0:
-        save_all(config.steps)
     return out
 
 
@@ -922,9 +1104,10 @@ def evaluate_cv_vae(
     batch_size: int = 1,
     crop_sizes: tuple[int, ...] = (256,),
     lengths: tuple[int, ...] = (1, 17, 33),
+    num_clips: int = 1,
     seed: int = 0,
 ) -> dict[str, Any]:
-    """Run the built-in exit-gate evaluation and save GT/reconstruction grids."""
+    """Run the built-in exit-gate evaluation averaged over ``num_clips`` clips and save GT/recon grids."""
 
     model.eval()
     teacher.eval()
@@ -934,33 +1117,51 @@ def evaluate_cv_vae(
     saved_rng = getattr(source, "rng", None)
     if saved_rng is not None:
         source.rng = random.Random(seed)
+    clip_runs = max(1, int(num_clips))
     try:
         for length in lengths:
             if length != 1 and (length - 1) % 4:
                 continue
-            try:
-                batch = source.sample_batch(batch_size, length, crop_sizes, 0.0)
-            except RuntimeError:
+            psnrs: list[float] = []
+            r2s: list[float] = []
+            ssims: list[float] = []
+            tdiffs: list[float] = []
+            saved_grid = False
+            for _ in range(clip_runs):
+                try:
+                    batch = source.sample_batch(batch_size, length, crop_sizes, 0.0)
+                except RuntimeError:
+                    continue
+                pixels = batch["pixels"].to(device)
+                posterior = model.encode(pixels).latent_dist
+                recon = model.decode(posterior.mode()).sample
+                _, z2_packed = encode_keyframes_2d(teacher, pixels, stride=4)
+                z3_packed = pack_bn_video(model, posterior.mean)
+                psnrs.append(psnr_frames(recon, pixels))
+                r2s.append(latent_r2(z3_packed, z2_packed))
+                if length > 1:
+                    pred_diff = recon[:, :, 1:] - recon[:, :, :-1]
+                    target_diff = pixels[:, :, 1:] - pixels[:, :, :-1]
+                    ssims.append(ssim_frames(recon, pixels))
+                    tdiffs.append(float((pred_diff - target_diff).abs().mean().cpu()))
+                if not saved_grid:
+                    save_comparison_grid(recon, pixels, out_dir / f"eval_t{length}_grid.png")
+                    saved_grid = True
+            if not psnrs:
                 skipped.append(int(length))
                 continue
-            pixels = batch["pixels"].to(device)
-            posterior = model.encode(pixels).latent_dist
-            recon = model.decode(posterior.mode()).sample
-            z2_native, z2_packed = encode_keyframes_2d(teacher, pixels, stride=4)
-            z3_packed = pack_bn_video(model, posterior.mean)
-            row = {
-                "psnr": psnr_frames(recon, pixels),
-                "latent_r2": latent_r2(z3_packed, z2_packed),
+            mean_r2 = sum(r2s) / len(r2s)
+            row: dict[str, Any] = {
+                "psnr": sum(psnrs) / len(psnrs),
+                "latent_r2": mean_r2,
+                "clips": len(psnrs),
             }
             if length > 1:
-                pred_diff = recon[:, :, 1:] - recon[:, :, :-1]
-                target_diff = pixels[:, :, 1:] - pixels[:, :, :-1]
                 row.update(
-                    ssim=ssim_frames(recon, pixels),
-                    l_tdiff=float((pred_diff - target_diff).abs().mean().cpu()),
-                    keyframe_latent_r2=latent_r2(z3_packed, z2_packed),
+                    ssim=sum(ssims) / len(ssims),
+                    l_tdiff=sum(tdiffs) / len(tdiffs),
+                    keyframe_latent_r2=mean_r2,
                 )
-            save_comparison_grid(recon, pixels, out_dir / f"eval_t{length}_grid.png")
             metrics[f"t{length}"] = row
     finally:
         if saved_rng is not None:
@@ -1010,6 +1211,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dec-align-weight", type=float, default=1.0)
     parser.add_argument("--deterministic-z", action="store_true", help="Use posterior mode instead of sampling.")
     parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--val-dir", type=Path, help="Optional held-out validation video directory for periodic eval.")
+    parser.add_argument("--val-manifest", type=Path, help="Optional held-out validation video JSONL manifest.")
+    parser.add_argument("--eval-every", type=int, default=0, help="Run periodic validation every N updates (0 disables).")
+    parser.add_argument("--eval-clips", type=int, default=16, help="Number of clips averaged per length during eval.")
+    parser.add_argument("--eval-lengths", default="1,17", help="Comma-separated frame lengths for periodic validation.")
+    parser.add_argument("--prefetch-workers", type=int, default=0, help="Background prefetch queue depth (>0 enables).")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
@@ -1039,6 +1247,12 @@ def main(argv: list[str] | None = None) -> None:
         image_dir=args.image_dir,
         seed=args.seed,
     )
+    val_source = (
+        VideoClipLibrary(video_manifest=args.val_manifest, video_dir=args.val_dir, seed=args.seed + 1000)
+        if (args.val_dir is not None or args.val_manifest is not None)
+        else None
+    )
+    eval_lengths = tuple(int(part.strip()) for part in args.eval_lengths.split(",") if part.strip()) or (1, 17)
     config = CVVAETrainConfig(
         stage=args.stage,
         steps=args.steps,
@@ -1070,6 +1284,11 @@ def main(argv: list[str] | None = None) -> None:
         dec_align_weight=args.dec_align_weight,
         sample_posterior=not args.deterministic_z,
         save_every=args.save_every,
+        log_every=args.log_every,
+        eval_every=args.eval_every,
+        eval_clips=args.eval_clips,
+        eval_lengths=eval_lengths,
+        prefetch_workers=args.prefetch_workers,
         seed=args.seed,
         backup_dir=args.backup_dir,
     )
@@ -1077,24 +1296,28 @@ def main(argv: list[str] | None = None) -> None:
         metrics = evaluate_cv_vae(
             model,
             teacher,
-            source,
+            val_source or source,
             args.out / "eval",
             device,
             batch_size=args.batch_size,
             crop_sizes=crop_sizes,
+            num_clips=args.eval_clips,
+            seed=args.seed,
         )
         print(json.dumps(metrics, indent=2))
         return
-    train(model, teacher, source, args.out, config, device, resume=args.resume)
+    train(model, teacher, source, args.out, config, device, resume=args.resume, val_source=val_source)
     if args.eval_final:
         metrics = evaluate_cv_vae(
             model,
             teacher,
-            source,
+            val_source or source,
             args.out / "eval",
             device,
             batch_size=args.batch_size,
             crop_sizes=crop_sizes,
+            num_clips=args.eval_clips,
+            seed=args.seed,
         )
         logger.info("final exit-gate metrics: %s", json.dumps(metrics))
 
