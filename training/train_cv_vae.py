@@ -22,6 +22,7 @@ import os
 import queue
 import random
 import shutil
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -502,6 +503,8 @@ class CVVAETrainConfig:
     prefetch_workers: int = 0
     seed: int = 0
     backup_dir: Path | None = None
+    backup_cmd: str | None = None
+    max_runtime_min: float = 0.0
 
 
 class _BatchPrefetcher:
@@ -548,12 +551,13 @@ class _BatchPrefetcher:
                     self._crop_sizes,
                     self._image_prob,
                 )
-                if not self._put(("ok", batch)):
+                rng_state = self._source.rng.getstate() if getattr(self._source, "rng", None) is not None else None
+                if not self._put(("ok", (batch, rng_state))):
                     return
         except BaseException as exc:
             self._put(("err", exc))
 
-    def next_batch(self) -> dict[str, Any]:
+    def next_batch(self) -> tuple[dict[str, Any], Any]:
         kind, payload = self._queue.get()
         if kind == "err":
             raise payload
@@ -686,6 +690,23 @@ def backup_latest(out: Path, backup_dir: Path) -> None:
             os.replace(tmp, dst)
 
 
+def _run_backup_cmd(cmd: str, out: Path, *, update: int, stage: int, reason: str) -> None:
+    """Execute an external backup hook (e.g., gdrive_sync.py upload) with checkpoint env vars."""
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "CV_VAE_OUT_DIR": str(out.resolve()),
+            "CV_VAE_STEP": str(int(update)),
+            "CV_VAE_STAGE": str(int(stage)),
+            "CV_VAE_BACKUP_REASON": reason,
+        }
+    )
+    proc = subprocess.run(cmd, shell=True, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"backup_cmd failed with exit code {proc.returncode} (step={update}, reason={reason})")
+
+
 def _move_optimizer_state(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
     for state in optimizer.state.values():
         for key, value in state.items():
@@ -721,6 +742,7 @@ def train(
     *,
     resume: Path | None = None,
     val_source: VideoClipLibrary | None = None,
+    run_status: dict[str, Any] | None = None,
 ) -> Path:
     """Train a ``CausalFlux2VAE`` and return the output checkpoint directory."""
 
@@ -816,13 +838,41 @@ def train(
                     logger.warning("could not restore CUDA RNG state: %s", exc)
             logger.info("resumed CV-VAE stage %d at update %d from %s", config.stage, start_update, checkpoint_dir)
 
+    backup_marker = out / ".backup_confirmed_step"
+
+    def _confirmed_backup_step() -> int:
+        if not backup_marker.is_file():
+            return -1
+        try:
+            return int(backup_marker.read_text(encoding="utf-8").strip())
+        except ValueError:
+            return -1
+
+    def _run_external_backups(update: int, *, reason: str, mark_confirmed: bool) -> None:
+        if config.backup_dir is not None:
+            backup_latest(out, Path(config.backup_dir))
+        if config.backup_cmd:
+            _run_backup_cmd(config.backup_cmd, out, update=update, stage=config.stage, reason=reason)
+        if mark_confirmed:
+            backup_marker.write_text(f"{int(update)}\n", encoding="utf-8")
+
     if start_update >= config.steps:
+        if (config.backup_dir is not None or config.backup_cmd) and _confirmed_backup_step() < start_update:
+            logger.info(
+                "retrying unconfirmed final backup for CV-VAE stage %d at update %d",
+                config.stage,
+                start_update,
+            )
+            _run_external_backups(start_update, reason="final", mark_confirmed=True)
         logger.info(
             "CV-VAE stage %d already at update %d >= target %d; nothing to run.",
             config.stage,
             start_update,
             config.steps,
         )
+        logger.info("CV_VAE_STAGE_DONE stage=%d step=%d target=%d", config.stage, start_update, config.steps)
+        if run_status is not None:
+            run_status.update(last_step=start_update, completed=True, exited_by_runtime=False)
         return out
 
     use_bf16 = config.dtype == "bf16"
@@ -834,7 +884,9 @@ def train(
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    def save_all(update: int) -> None:
+    last_source_rng_state = source.rng.getstate() if getattr(source, "rng", None) is not None else None
+
+    def save_all(update: int, *, reason: str = "save") -> None:
         save_training_checkpoint(
             out,
             model,
@@ -844,10 +896,9 @@ def train(
             ema=ema,
             discriminator=discriminator,
             disc_optimizer=disc_optimizer,
-            source_rng_state=source.rng.getstate() if getattr(source, "rng", None) is not None else None,
+            source_rng_state=last_source_rng_state,
         )
-        if config.backup_dir is not None:
-            backup_latest(out, Path(config.backup_dir))
+        _run_external_backups(update, reason=reason, mark_confirmed=True)
 
     optimizer.zero_grad(set_to_none=True)
     if disc_optimizer is not None:
@@ -868,8 +919,11 @@ def train(
         if config.prefetch_workers > 0 and remaining_micro > 0
         else None
     )
+    t_train_start = time.monotonic()
     t_log = time.time()
     updates_since_log = 0
+    last_completed_update = start_update
+    exited_by_runtime = False
     try:
         for micro in range(start_update * config.accum, config.steps * config.accum):
             update = micro // config.accum + 1
@@ -880,11 +934,11 @@ def train(
                 for group in disc_optimizer.param_groups:
                     group["lr"] = (config.disc_lr or config.lr) * scale
 
-            batch = (
-                prefetcher.next_batch()
-                if prefetcher is not None
-                else source.sample_batch(config.batch_size, frames, crop_sizes, config.image_prob)
-            )
+            if prefetcher is not None:
+                batch, last_source_rng_state = prefetcher.next_batch()
+            else:
+                batch = source.sample_batch(config.batch_size, frames, crop_sizes, config.image_prob)
+                last_source_rng_state = source.rng.getstate() if getattr(source, "rng", None) is not None else None
             pixels = batch["pixels"].to(device=device, dtype=torch.float32)
             autocast_enabled = use_bf16 and device.type in {"cuda", "cpu"}
             gan_active = discriminator is not None and update >= config.gan_start_step
@@ -1012,14 +1066,47 @@ def train(
                         if isinstance(v, dict) and "psnr" in v
                     )
                     logger.info("[val stage%d step %d] %s", config.stage, update, summary)
-                    if config.backup_dir is not None and update % max(1, config.save_every) != 0 and update != config.steps:
-                        backup_latest(out, Path(config.backup_dir))
+                hit_runtime_limit = (
+                    config.max_runtime_min > 0.0
+                    and update < config.steps
+                    and (time.monotonic() - t_train_start) >= config.max_runtime_min * 60.0
+                )
+                saved_this_step = False
                 if update % max(1, config.save_every) == 0 or update == config.steps:
-                    save_all(update)
+                    save_all(update, reason="final" if update == config.steps else "save")
+                    saved_this_step = True
                     logger.info("saved CV-VAE checkpoint at update %d", update)
+                elif (
+                    val_source is not None
+                    and config.eval_every > 0
+                    and update % config.eval_every == 0
+                    and not hit_runtime_limit
+                ):
+                    _run_external_backups(update, reason="val", mark_confirmed=False)
+                last_completed_update = update
+                if hit_runtime_limit:
+                    if not saved_this_step:
+                        save_all(update, reason="chunk_exit")
+                        logger.info("saved CV-VAE chunk checkpoint at update %d", update)
+                    elapsed_s = time.monotonic() - t_train_start
+                    logger.info(
+                        "CV_VAE_CHUNK_DONE stage=%d step=%d target=%d elapsed_s=%.1f",
+                        config.stage,
+                        update,
+                        config.steps,
+                        elapsed_s,
+                    )
+                    exited_by_runtime = True
+                    break
     finally:
         if prefetcher is not None:
             prefetcher.close()
+
+    completed = (not exited_by_runtime) and last_completed_update >= config.steps
+    if completed:
+        logger.info("CV_VAE_STAGE_DONE stage=%d step=%d target=%d", config.stage, last_completed_update, config.steps)
+    if run_status is not None:
+        run_status.update(last_step=last_completed_update, completed=completed, exited_by_runtime=exited_by_runtime)
 
     return out
 
@@ -1220,6 +1307,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prefetch-workers", type=int, default=0, help="Background prefetch queue depth (>0 enables).")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--backup-dir", type=Path)
+    parser.add_argument(
+        "--backup-cmd",
+        default=None,
+        help="Optional shell hook executed after checkpoint/val saves with CV_VAE_{OUT_DIR,STEP,STAGE,BACKUP_REASON}.",
+    )
+    parser.add_argument(
+        "--max-runtime-min",
+        type=float,
+        default=0.0,
+        help="Soft wall-clock limit in minutes; saves cleanly and emits CV_VAE_CHUNK_DONE when reached (0 disables).",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--evaluate-only", action="store_true")
@@ -1291,6 +1389,8 @@ def main(argv: list[str] | None = None) -> None:
         prefetch_workers=args.prefetch_workers,
         seed=args.seed,
         backup_dir=args.backup_dir,
+        backup_cmd=args.backup_cmd,
+        max_runtime_min=args.max_runtime_min,
     )
     if args.evaluate_only:
         metrics = evaluate_cv_vae(
@@ -1306,8 +1406,9 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(json.dumps(metrics, indent=2))
         return
-    train(model, teacher, source, args.out, config, device, resume=args.resume, val_source=val_source)
-    if args.eval_final:
+    run_status: dict[str, Any] = {}
+    train(model, teacher, source, args.out, config, device, resume=args.resume, val_source=val_source, run_status=run_status)
+    if args.eval_final and run_status.get("completed", False):
         metrics = evaluate_cv_vae(
             model,
             teacher,

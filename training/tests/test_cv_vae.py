@@ -481,3 +481,138 @@ def test_periodic_val_eval_multiclip_and_prefetch(tmp_path: Path) -> None:
     assert metrics["t5"]["clips"] == 4
 
 
+def test_max_runtime_chunk_exit_resume_and_backup_cmd(tmp_path: Path) -> None:
+    import sys
+
+    from training.train_cv_vae import CVVAETrainConfig, VideoClipLibrary, train
+
+    vid_dir = tmp_path / "videos"
+    vid_dir.mkdir()
+    _write_tiny_video(vid_dir / "clip.mp4", frames=9, size=32)
+
+    hook_log = tmp_path / "hook_events.jsonl"
+    fail_once = tmp_path / "fail_final_once.flag"
+    hook_script = tmp_path / "hook.py"
+    hook_script.write_text(
+        "import json, os, pathlib, sys\n"
+        f"p = pathlib.Path({str(hook_log)!r})\n"
+        f"flag = pathlib.Path({str(fail_once)!r})\n"
+        "row = {k: os.environ.get(k) for k in ('CV_VAE_OUT_DIR', 'CV_VAE_STEP', 'CV_VAE_STAGE', 'CV_VAE_BACKUP_REASON')}\n"
+        "if row['CV_VAE_BACKUP_REASON'] == 'final' and flag.exists():\n"
+        "    flag.unlink()\n"
+        "    sys.exit(7)\n"
+        "with p.open('a', encoding='utf-8') as f: f.write(json.dumps(row) + '\\n')\n",
+        encoding="utf-8",
+    )
+    backup_cmd = f'"{sys.executable}" "{hook_script}"'
+
+    out_dir = tmp_path / "chunk_run"
+    teacher, model = make_pair(111)
+    status1: dict[str, object] = {}
+    # Tiny positive max_runtime_min triggers a clean chunk exit after update 1 (< target 3) with accum=2
+    train(
+        model,
+        teacher,
+        VideoClipLibrary(video_dir=vid_dir, seed=31),
+        out_dir,
+        CVVAETrainConfig(
+            stage=1,
+            steps=3,
+            batch_size=1,
+            frames=5,
+            crop_sizes=(32,),
+            image_prob=0.0,
+            dtype="fp32",
+            lr=1e-4,
+            warmup_steps=1,
+            accum=2,
+            lpips_weight=0.0,
+            save_every=10,
+            log_every=1,
+            prefetch_workers=2,
+            backup_cmd=backup_cmd,
+            max_runtime_min=1e-6,
+        ),
+        torch.device("cpu"),
+        run_status=status1,
+    )
+    assert status1 == {"last_step": 1, "completed": False, "exited_by_runtime": True}
+    state1 = torch.load(out_dir / "trainer_state.pt", map_location="cpu", weights_only=False)
+    assert state1["step"] == 1
+    log1 = [json.loads(line) for line in (out_dir / "train_log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["step"] for r in log1] == [1]
+    events1 = [json.loads(line) for line in hook_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(events1) == 1
+    assert events1[0]["CV_VAE_STEP"] == "1"
+    assert events1[0]["CV_VAE_BACKUP_REASON"] == "chunk_exit"
+
+    # Simulate transient failure in final backup_cmd: local step reaches 3, but backup is unconfirmed
+    fail_once.write_text("1", encoding="utf-8")
+    teacher2, model2 = make_pair(112)
+    with pytest.raises(RuntimeError, match="backup_cmd failed"):
+        train(
+            model2,
+            teacher2,
+            VideoClipLibrary(video_dir=vid_dir, seed=32),
+            out_dir,
+            CVVAETrainConfig(
+                stage=1,
+                steps=3,
+                batch_size=1,
+                frames=5,
+                crop_sizes=(32,),
+                image_prob=0.0,
+                dtype="fp32",
+                lr=1e-4,
+                warmup_steps=1,
+                accum=2,
+                lpips_weight=0.0,
+                save_every=10,
+                log_every=1,
+                prefetch_workers=2,
+                backup_cmd=backup_cmd,
+                max_runtime_min=0.0,
+            ),
+            torch.device("cpu"),
+            resume=out_dir,
+        )
+    log2 = [json.loads(line) for line in (out_dir / "train_log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["step"] for r in log2] == [1, 2, 3]
+
+    # Next resume sees step 3 >= 3 with unconfirmed backup -> retries final backup_cmd and marks completed
+    teacher3, model3 = make_pair(113)
+    status3: dict[str, object] = {}
+    train(
+        model3,
+        teacher3,
+        VideoClipLibrary(video_dir=vid_dir, seed=33),
+        out_dir,
+        CVVAETrainConfig(
+            stage=1,
+            steps=3,
+            batch_size=1,
+            frames=5,
+            crop_sizes=(32,),
+            image_prob=0.0,
+            dtype="fp32",
+            lr=1e-4,
+            warmup_steps=1,
+            accum=2,
+            lpips_weight=0.0,
+            save_every=10,
+            log_every=1,
+            backup_cmd=backup_cmd,
+            max_runtime_min=0.0,
+        ),
+        torch.device("cpu"),
+        resume=out_dir,
+        run_status=status3,
+    )
+    assert status3 == {"last_step": 3, "completed": True, "exited_by_runtime": False}
+    events3 = [json.loads(line) for line in hook_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(events3) == 2
+    assert events3[1]["CV_VAE_STEP"] == "3"
+    assert events3[1]["CV_VAE_BACKUP_REASON"] == "final"
+
+
+
